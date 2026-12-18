@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AntigravityGateway/AntigravityGateway.csproj" />
+    <Project Path="src/AgyWorkerAgent/AgyWorkerAgent.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AntigravityGateway.Tests/AntigravityGateway.Tests.csproj" />
+  </Folder>
+</Solution>

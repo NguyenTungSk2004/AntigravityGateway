@@ -1,0 +1,42 @@
+# Stage 1: Build AgyWorkerAgent (Minimal API)
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY src/AgyWorkerAgent/AgyWorkerAgent.csproj src/AgyWorkerAgent/
+RUN dotnet restore src/AgyWorkerAgent/AgyWorkerAgent.csproj
+
+COPY src/AgyWorkerAgent/ src/AgyWorkerAgent/
+RUN dotnet publish src/AgyWorkerAgent/AgyWorkerAgent.csproj -c Release -o /app/publish --no-restore
+
+# Stage 2: Runtime image with AgyWorkerAgent + agy CLI (Linux)
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    gzip \
+    tar \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Google Antigravity CLI (agy) for Linux
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+ENV PATH="/root/.local/bin:/usr/local/bin:${PATH}" \
+    ASPNETCORE_URLS=http://+:8080 \
+    AGY_CLI_PATH=agy \
+    AGY_WORKDIR=/workspace/sandbox-cwd \
+    AGY_USE_SANDBOX_FLAG=true
+
+# Verify agy CLI is installed and reachable on PATH
+RUN which agy && (agy --version || agy --help > /dev/null)
+
+COPY --from=build /app/publish ./
+
+RUN mkdir -p /workspace/sandbox-cwd /root/.gemini /root/.config /root/.local/share
+
+EXPOSE 8080
+
+ENTRYPOINT ["dotnet", "AgyWorkerAgent.dll"]

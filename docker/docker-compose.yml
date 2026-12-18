@@ -1,0 +1,47 @@
+x-worker-common: &worker-common
+  image: agy-worker:latest
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.worker
+  restart: unless-stopped
+  environment:
+    - WORKER_SECRET=${WORKER_SECRET:-change-me-local-secret}
+    - AGY_CLI_PATH=agy
+    - AGY_USE_SANDBOX_FLAG=true
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS -H \"X-Worker-Secret: $${WORKER_SECRET:-change-me-local-secret}\" http://localhost:8080/internal/health || exit 1"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+
+services:
+  agy-acc1:
+    <<: *worker-common
+    container_name: agy-acc1
+    ports:
+      - "127.0.0.1:5101:8080"
+    volumes:
+      - ./worker-data/acc1/gemini:/root/.gemini
+      - ./worker-data/acc1/config:/root/.config
+      - ./worker-data/acc1/local-share:/root/.local/share
+
+  agy-acc2:
+    <<: *worker-common
+    container_name: agy-acc2
+    ports:
+      - "127.0.0.1:5102:8080"
+    volumes:
+      - ./worker-data/acc2/gemini:/root/.gemini
+      - ./worker-data/acc2/config:/root/.config
+      - ./worker-data/acc2/local-share:/root/.local/share
+
+  agy-acc3:
+    <<: *worker-common
+    container_name: agy-acc3
+    ports:
+      - "127.0.0.1:5103:8080"
+    volumes:
+      - ./worker-data/acc3/gemini:/root/.gemini
+      - ./worker-data/acc3/config:/root/.config
+      - ./worker-data/acc3/local-share:/root/.local/share

@@ -1,0 +1,17 @@
+## .NET build outputs
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+.vscode/
+
+## Local secrets & runtime data
+**/appsettings.Development.json
+**/appsettings.Local.json
+**/sandbox-cwd/
+**/wwwroot/_generated/
+docker/worker-data/
+docker/.env
+*.log
