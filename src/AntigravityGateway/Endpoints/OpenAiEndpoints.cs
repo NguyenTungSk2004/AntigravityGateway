@@ -102,6 +102,13 @@ public static partial class OpenAiEndpoints
         var completionId = $"chatcmpl-{Guid.NewGuid():N}";
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
+        var allowedToolNames = req.Tools?
+            .Select(t => t.Function?.Name)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n!)
+            .ToList();
+        var hasTools = allowedToolNames is { Count: > 0 };
+
         if (!req.Stream)
         {
             var result = await runner.RunAsync(new AgyRunRequest(prompt, model, Images: images), ct);
@@ -119,6 +126,21 @@ public static partial class OpenAiEndpoints
                 ? result.Usage.OutputTokens
                 : PromptBuilder.EstimateTokens(result.ResponseText);
 
+            var responseMessage = new OpenAiResponseMessage("assistant", result.ResponseText);
+            var finishReason = "stop";
+            if (hasTools)
+            {
+                var parsed = OpenAiToolCallParser.Parse(result.ResponseText, allowedToolNames);
+                if (parsed.ToolCalls.Count > 0)
+                {
+                    responseMessage = new OpenAiResponseMessage(
+                        "assistant",
+                        string.IsNullOrWhiteSpace(parsed.CleanContent) ? null : parsed.CleanContent,
+                        parsed.ToolCalls);
+                    finishReason = "tool_calls";
+                }
+            }
+
             var response = new OpenAiChatCompletionResponse(
                 Id: completionId,
                 Object: "chat.completion",
@@ -128,8 +150,8 @@ public static partial class OpenAiEndpoints
                 [
                     new OpenAiChoice(
                         Index: 0,
-                        Message: new OpenAiResponseMessage("assistant", result.ResponseText),
-                        FinishReason: "stop")
+                        Message: responseMessage,
+                        FinishReason: finishReason)
                 ],
                 Usage: new OpenAiUsage(promptTokens, completionTokens, promptTokens + completionTokens));
 
@@ -149,6 +171,54 @@ public static partial class OpenAiEndpoints
             completionId, "chat.completion.chunk", created, model,
             [new OpenAiChunkChoice(0, new OpenAiDelta(Role: "assistant"), null)]);
         await WriteSseAsync(context.Response, JsonSerializer.Serialize(roleChunk, JsonOptions), ct);
+
+        if (hasTools)
+        {
+            var fullBuffer = new StringBuilder();
+            await foreach (var evt in runner.StreamAsync(new AgyRunRequest(prompt, model, Images: images), ct))
+            {
+                if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
+                {
+                    fullBuffer.Append(evt.TextDelta);
+                }
+                else if (evt.Type == AgyEventType.Result && fullBuffer.Length == 0 && !string.IsNullOrEmpty(evt.FullResponse))
+                {
+                    fullBuffer.Append(evt.FullResponse);
+                }
+            }
+
+            var parsed = OpenAiToolCallParser.Parse(fullBuffer.ToString(), allowedToolNames);
+            if (!string.IsNullOrWhiteSpace(parsed.CleanContent))
+            {
+                var textChunk = new OpenAiChatCompletionChunk(
+                    completionId, "chat.completion.chunk", created, model,
+                    [new OpenAiChunkChoice(0, new OpenAiDelta(Content: parsed.CleanContent), null)]);
+                await WriteSseAsync(context.Response, JsonSerializer.Serialize(textChunk, JsonOptions), ct);
+            }
+
+            if (parsed.ToolCalls.Count > 0)
+            {
+                var indexedCalls = parsed.ToolCalls.Select((call, idx) => call with { Index = idx }).ToList();
+                var toolChunk = new OpenAiChatCompletionChunk(
+                    completionId, "chat.completion.chunk", created, model,
+                    [new OpenAiChunkChoice(0, new OpenAiDelta(ToolCalls: indexedCalls), null)]);
+                await WriteSseAsync(context.Response, JsonSerializer.Serialize(toolChunk, JsonOptions), ct);
+
+                var toolStopChunk = new OpenAiChatCompletionChunk(
+                    completionId, "chat.completion.chunk", created, model,
+                    [new OpenAiChunkChoice(0, new OpenAiDelta(), "tool_calls")]);
+                await WriteSseAsync(context.Response, JsonSerializer.Serialize(toolStopChunk, JsonOptions), ct);
+                await WriteSseAsync(context.Response, "[DONE]", ct);
+                return;
+            }
+
+            var doneChunk = new OpenAiChatCompletionChunk(
+                completionId, "chat.completion.chunk", created, model,
+                [new OpenAiChunkChoice(0, new OpenAiDelta(), "stop")]);
+            await WriteSseAsync(context.Response, JsonSerializer.Serialize(doneChunk, JsonOptions), ct);
+            await WriteSseAsync(context.Response, "[DONE]", ct);
+            return;
+        }
 
         var emittedAnyText = false;
         await foreach (var evt in runner.StreamAsync(new AgyRunRequest(prompt, model, Images: images), ct))

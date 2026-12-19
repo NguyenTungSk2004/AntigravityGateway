@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using AntigravityGateway.Models;
 using AntigravityGateway.Options;
 using Microsoft.Extensions.Options;
@@ -94,7 +95,16 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
     public string BuildFromOpenAiRequest(OpenAiChatCompletionRequest request)
     {
         var sb = new StringBuilder();
-        AppendSafetyHeader(sb);
+        var hasActiveTools = request.Tools is { Count: > 0 } && !IsToolChoiceNone(request.ToolChoice);
+
+        if (hasActiveTools)
+        {
+            AppendToolProtocolHeader(sb, request.Tools!, request.ToolChoice);
+        }
+        else
+        {
+            AppendSafetyHeader(sb);
+        }
 
         var messages = request.Messages ?? [];
         var systemParts = messages
@@ -125,20 +135,77 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
             sb.AppendLine("[Conversation]");
             foreach (var msg in nonSystem)
             {
-                var label = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase)
-                    ? "Assistant"
-                    : "User";
-                var text = msg.GetTextContent();
-                if (!string.IsNullOrWhiteSpace(text))
+                var role = msg.Role.Trim().ToLowerInvariant();
+                if (role == "tool")
                 {
-                    sb.AppendLine($"{label}: {text}");
+                    var idText = string.IsNullOrWhiteSpace(msg.ToolCallId) ? "unknown" : msg.ToolCallId;
+                    var nameText = string.IsNullOrWhiteSpace(msg.Name) ? "tool" : msg.Name;
+                    sb.AppendLine($"ToolResult (id={idText}, name={nameText}): {msg.GetTextContent()}");
+                }
+                else if (role == "assistant" && msg.ToolCalls is { Count: > 0 })
+                {
+                    var text = msg.GetTextContent();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        sb.AppendLine($"Assistant: {text}");
+                    }
+                    sb.AppendLine($"Assistant [tool_calls]: {JsonSerializer.Serialize(msg.ToolCalls)}");
+                }
+                else
+                {
+                    var label = role == "assistant" ? "Assistant" : "User";
+                    var text = msg.GetTextContent();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        sb.AppendLine($"{label}: {text}");
+                    }
                 }
             }
             sb.AppendLine();
-            sb.Append("Respond as Assistant to the latest User message.");
+            sb.Append("Respond as Assistant to the latest message.");
         }
 
         return sb.ToString().Trim();
+    }
+
+    private static bool IsToolChoiceNone(JsonElement? toolChoice) =>
+        toolChoice is { ValueKind: JsonValueKind.String } elem &&
+        string.Equals(elem.GetString(), "none", StringComparison.OrdinalIgnoreCase);
+
+    private static void AppendToolProtocolHeader(StringBuilder sb, IReadOnlyList<OpenAiTool> tools, JsonElement? toolChoice)
+    {
+        sb.AppendLine("[External Client Tools Protocol]");
+        sb.AppendLine("Do NOT use any internal CLI/local filesystem/shell tools of your own environment.");
+        sb.AppendLine("Instead, the CALLING CLIENT provides the external tools listed below and will execute them for you.");
+        sb.AppendLine("NEVER claim you do not have access to these tools.");
+        sb.AppendLine("Whenever you need to call one or more tools, emit ONLY XML-wrapped JSON blocks in this exact format:");
+        sb.AppendLine("<tool_call>{\"name\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}</tool_call>");
+        sb.AppendLine("You may emit multiple <tool_call>...</tool_call> blocks in one response.");
+        sb.AppendLine("After receiving ToolResult messages, continue calling more tools if needed or provide your final natural-language answer without <tool_call> tags.");
+
+        if (toolChoice is { ValueKind: JsonValueKind.String } choiceStr &&
+            string.Equals(choiceStr.GetString(), "required", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine("IMPORTANT: You MUST call at least one tool from the list below in your response.");
+        }
+        else if (toolChoice is { ValueKind: JsonValueKind.Object } choiceObj &&
+                 choiceObj.TryGetProperty("function", out var fnProp) &&
+                 fnProp.TryGetProperty("name", out var nameProp) &&
+                 nameProp.ValueKind == JsonValueKind.String)
+        {
+            sb.AppendLine($"IMPORTANT: You MUST call the tool '{nameProp.GetString()}' in your response.");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("[Available Client Tools]");
+        foreach (var tool in tools)
+        {
+            var fn = tool.Function;
+            if (fn is null || string.IsNullOrWhiteSpace(fn.Name)) continue;
+            var paramsJson = fn.Parameters.HasValue ? fn.Parameters.Value.GetRawText() : "{}";
+            sb.AppendLine($"- {fn.Name}: {fn.Description ?? string.Empty} | parameters: {paramsJson}");
+        }
+        sb.AppendLine();
     }
 
     public string BuildForNativeMessage(string message, string? systemInstruction = null, bool isNewConversation = true)

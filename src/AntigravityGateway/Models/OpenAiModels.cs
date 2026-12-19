@@ -29,17 +29,34 @@ public sealed class OpenAiChatCompletionRequest
     [JsonPropertyName("user")]
     [Description("Mã định danh người dùng cuối để theo dõi (tùy chọn).")]
     public string? User { get; set; }
+
+    [JsonPropertyName("tools")]
+    [Description("Danh sách công cụ (function calling) theo chuẩn OpenAI.")]
+    public List<OpenAiTool>? Tools { get; set; }
+
+    [JsonPropertyName("tool_choice")]
+    [Description("Chiến lược chọn tool: 'auto', 'none', 'required' hoặc object chỉ định tên function.")]
+    public JsonElement? ToolChoice { get; set; }
 }
 
 public sealed class OpenAiMessage
 {
     [JsonPropertyName("role")]
-    [Description("Vai trò: 'system', 'user', hoặc 'assistant'.")]
+    [Description("Vai trò: 'system', 'user', 'assistant', hoặc 'tool'.")]
     public string Role { get; set; } = "user";
 
     [JsonPropertyName("content")]
     [Description("Chuỗi văn bản, hoặc mảng [{ type: 'text', text }, { type: 'image_url', image_url: { url: 'data:image/png;base64,...' } }].")]
     public JsonElement Content { get; set; }
+
+    [JsonPropertyName("tool_calls")]
+    public List<OpenAiToolCall>? ToolCalls { get; set; }
+
+    [JsonPropertyName("tool_call_id")]
+    public string? ToolCallId { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
 
     public string GetTextContent()
     {
@@ -138,7 +155,35 @@ public sealed record OpenAiChoice(
 
 public sealed record OpenAiResponseMessage(
     [property: JsonPropertyName("role")] string Role,
-    [property: JsonPropertyName("content")] string Content);
+    [property: JsonPropertyName("content")] string? Content,
+    [property: JsonPropertyName("tool_calls")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    List<OpenAiToolCall>? ToolCalls = null);
+
+public sealed record OpenAiTool(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("function")] OpenAiToolFunction Function);
+
+public sealed record OpenAiToolFunction(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("description")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Description = null,
+    [property: JsonPropertyName("parameters")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    JsonElement? Parameters = null);
+
+public sealed record OpenAiToolCall(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("function")] OpenAiToolCallFunction Function,
+    [property: JsonPropertyName("index")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? Index = null);
+
+public sealed record OpenAiToolCallFunction(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("arguments")] string Arguments);
 
 public sealed record OpenAiUsage(
     [property: JsonPropertyName("prompt_tokens")] int PromptTokens,
@@ -163,7 +208,10 @@ public sealed record OpenAiDelta(
     string? Role = null,
     [property: JsonPropertyName("content")]
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? Content = null);
+    string? Content = null,
+    [property: JsonPropertyName("tool_calls")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    List<OpenAiToolCall>? ToolCalls = null);
 
 public sealed record OpenAiModelListResponse(
     [property: JsonPropertyName("object")] string Object,
