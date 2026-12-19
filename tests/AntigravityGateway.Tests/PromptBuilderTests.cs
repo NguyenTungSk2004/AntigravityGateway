@@ -56,4 +56,50 @@ public sealed class PromptBuilderTests
         Assert.Contains("Be brief.", prompt);
         Assert.Contains("Hello", prompt);
     }
+
+    [Fact]
+    public void BuildFromGeminiRequest_WithStartIndex_EmitsOnlyDeltaWithoutSystemInstruction()
+    {
+        var req = new GeminiGenerateContentRequest
+        {
+            SystemInstruction = new GeminiContent
+            {
+                Parts = [new GeminiPart { Text = "Answer concisely in Vietnamese." }]
+            },
+            Contents =
+            [
+                new GeminiContent { Role = "user", Parts = [new GeminiPart { Text = "Hi" }] },
+                new GeminiContent { Role = "model", Parts = [new GeminiPart { Text = "Chao ban!" }] },
+                new GeminiContent { Role = "user", Parts = [new GeminiPart { Text = "2+2=?" }] }
+            ]
+        };
+
+        var delta = _builder.BuildFromGeminiRequest(req, startIndex: 2);
+
+        Assert.Contains("2+2=?", delta);
+        Assert.DoesNotContain("Chao ban!", delta);
+        Assert.DoesNotContain("[System Instruction]", delta);
+    }
+
+    [Fact]
+    public void BuildFromOpenAiRequest_WithStartIndex_EmitsOnlyDeltaWithoutSystemInstruction()
+    {
+        var req = new OpenAiChatCompletionRequest
+        {
+            Messages =
+            [
+                new OpenAiMessage { Role = "system", Content = JsonDocument.Parse("\"Be brief.\"").RootElement.Clone() },
+                new OpenAiMessage { Role = "user", Content = JsonDocument.Parse("\"First question\"").RootElement.Clone() },
+                new OpenAiMessage { Role = "assistant", Content = JsonDocument.Parse("\"First answer\"").RootElement.Clone() },
+                new OpenAiMessage { Role = "user", Content = JsonDocument.Parse("\"Follow-up\"").RootElement.Clone() }
+            ]
+        };
+
+        var delta = _builder.BuildFromOpenAiRequest(req, startIndex: 2);
+
+        Assert.Contains("Follow-up", delta);
+        Assert.DoesNotContain("First question", delta);
+        Assert.DoesNotContain("First answer", delta);
+        Assert.DoesNotContain("[System Instruction]", delta);
+    }
 }

@@ -126,8 +126,9 @@ public sealed class WorkerPoolFailoverTests
 
         var statuses = runner.GetWorkerStatuses();
         var failedStatus = statuses.Single(s => s.Id == firstTriedWorker);
-        Assert.Equal("cooldown", failedStatus.Status);
-        Assert.NotNull(failedStatus.CooldownUntil);
+        Assert.Equal("healthy", failedStatus.Status);
+        Assert.NotNull(failedStatus.ModelCooldowns);
+        Assert.Contains(failedStatus.ModelCooldowns, m => m.Model == "gemini-4-hydrogen-medium");
     }
 
     [Fact]
@@ -384,6 +385,66 @@ public sealed class WorkerPoolFailoverTests
         Assert.Equal("acc1", result.WorkerId);
         Assert.Equal("Recovered immediately!", result.ResponseText);
         Assert.Equal("healthy", runner.GetWorkerStatuses().Single(s => s.Id == "acc1").Status);
+    }
+
+    [Fact]
+    public async Task StreamAsync_WithFallbackPrompt_FailsOverEvenWhenPinnedFallbackDisabled()
+    {
+        var (runner, pool, transport) = CreatePoolRunner(fallbackOnPinnedQuota: false, workerCount: 2);
+        using var _ = runner;
+        using var __ = pool;
+
+        // Pin conv-1 to acc1
+        pool.BindConversation("conv-1", "acc1");
+        pool.MarkCooldown("acc1", TimeSpan.FromSeconds(30), "Connection refused", AgyErrorKind.TransportUnavailable);
+
+        transport.StreamHandler = (worker, req) =>
+        [
+            new AgyStreamEvent(AgyEventType.Init, ConversationId: "conv-2"),
+            new AgyStreamEvent(AgyEventType.TextDelta, ConversationId: "conv-2", TextDelta: "OK from acc2"),
+            new AgyStreamEvent(AgyEventType.Result, ConversationId: "conv-2", FullResponse: "OK from acc2", Status: "SUCCESS",
+                Usage: new AgyTokenUsage(100, 20, 0, 40, 120))
+        ];
+
+        var result = await runner.RunAsync(
+            new AgyRunRequest(
+                Prompt: "Delta only",
+                Model: "gemini-4-hydrogen-medium",
+                ConversationId: "conv-1",
+                FallbackPrompt: "FULL ORIGINAL CONTEXT\nUser: Delta only"),
+            CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("acc2", result.WorkerId);
+        Assert.Single(transport.Calls);
+        Assert.Null(transport.Calls[0].Request.ConversationId);
+        Assert.Equal("FULL ORIGINAL CONTEXT\nUser: Delta only", transport.Calls[0].Request.Prompt);
+
+        var acc2Snapshot = runner.GetWorkerStatuses().Single(s => s.Id == "acc2");
+        Assert.NotNull(acc2Snapshot.Usage);
+        Assert.Equal(1, acc2Snapshot.Usage.TotalRequests);
+        Assert.Equal(100, acc2Snapshot.Usage.TotalInputTokens);
+        Assert.Equal(20, acc2Snapshot.Usage.TotalOutputTokens);
+        Assert.Equal(40, acc2Snapshot.Usage.TotalCacheReadTokens);
+    }
+
+    [Fact]
+    public void WorkerPoolManager_PerModelCooldown_DoesNotBlockOtherModels()
+    {
+        var (_, pool, _) = CreatePoolRunner(workerCount: 1);
+        using var _ = pool;
+
+        pool.MarkCooldown("acc1", TimeSpan.FromSeconds(60), "429 quota exceeded", AgyErrorKind.QuotaExceeded, model: "gemini-4-neon-high");
+
+        var blocked = pool.SelectWorker(null, new HashSet<string>(), true, model: "gemini-4-neon-high");
+        Assert.Null(blocked.Slot);
+        Assert.Equal(AgyErrorKind.QuotaExceeded, blocked.BlockingErrorKind);
+        Assert.NotNull(blocked.RetryAfterSeconds);
+        Assert.True(blocked.RetryAfterSeconds > 0);
+
+        var allowed = pool.SelectWorker(null, new HashSet<string>(), true, model: "gemini-4-hydrogen-medium");
+        Assert.NotNull(allowed.Slot);
+        Assert.Equal("acc1", allowed.Slot.Id);
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

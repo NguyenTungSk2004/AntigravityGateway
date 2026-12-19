@@ -185,10 +185,16 @@ public sealed record OpenAiToolCallFunction(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("arguments")] string Arguments);
 
+public sealed record OpenAiPromptTokensDetails(
+    [property: JsonPropertyName("cached_tokens")] int CachedTokens);
+
 public sealed record OpenAiUsage(
     [property: JsonPropertyName("prompt_tokens")] int PromptTokens,
     [property: JsonPropertyName("completion_tokens")] int CompletionTokens,
-    [property: JsonPropertyName("total_tokens")] int TotalTokens);
+    [property: JsonPropertyName("total_tokens")] int TotalTokens,
+    [property: JsonPropertyName("prompt_tokens_details")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    OpenAiPromptTokensDetails? PromptTokensDetails = null);
 
 public sealed record OpenAiChatCompletionChunk(
     [property: JsonPropertyName("id")] string Id,

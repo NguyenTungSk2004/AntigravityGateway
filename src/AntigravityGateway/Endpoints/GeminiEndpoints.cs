@@ -106,9 +106,12 @@ public static class GeminiEndpoints
         HttpContext context,
         IAgyCliRunner runner,
         PromptBuilder promptBuilder,
+        ConversationMatchStore matchStore,
         IOptions<AgyProxyOptions> options,
         CancellationToken ct)
     {
+        EnsureRequestIdHeader(context);
+
         var decoded = Uri.UnescapeDataString(modelAction);
         var colonIdx = decoded.LastIndexOf(':');
         if (colonIdx <= 0 || colonIdx >= decoded.Length - 1)
@@ -135,11 +138,11 @@ public static class GeminiEndpoints
         switch (action)
         {
             case "generateContent":
-                await HandleGenerateContentAsync(model, context, runner, promptBuilder, ct);
+                await HandleGenerateContentAsync(model, context, runner, promptBuilder, matchStore, options.Value, ct);
                 break;
 
             case "streamGenerateContent":
-                await HandleStreamGenerateContentAsync(model, context, runner, promptBuilder, ct);
+                await HandleStreamGenerateContentAsync(model, context, runner, promptBuilder, matchStore, options.Value, ct);
                 break;
 
             case "countTokens":
@@ -158,6 +161,8 @@ public static class GeminiEndpoints
         HttpContext context,
         IAgyCliRunner runner,
         PromptBuilder promptBuilder,
+        ConversationMatchStore matchStore,
+        AgyProxyOptions options,
         CancellationToken ct)
     {
         var req = await ReadJsonBodyAsync<GeminiGenerateContentRequest>(context, ct);
@@ -168,28 +173,47 @@ public static class GeminiEndpoints
             return;
         }
 
-        var prompt = promptBuilder.BuildFromGeminiRequest(req);
-        var images = PromptBuilder.ExtractGeminiImages(req);
-        if (string.IsNullOrWhiteSpace(prompt) && images.Count == 0)
+        var fullPrompt = promptBuilder.BuildFromGeminiRequest(req, startIndex: 0);
+        var fullImages = PromptBuilder.ExtractGeminiImages(req, startIndex: 0);
+        if (string.IsNullOrWhiteSpace(fullPrompt) && fullImages.Count == 0)
         {
             await WriteGeminiErrorAsync(context, StatusCodes.Status400BadRequest,
                 "Request must contain non-empty 'contents'.", "INVALID_ARGUMENT");
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(prompt))
+        if (string.IsNullOrWhiteSpace(fullPrompt))
         {
-            prompt = "Describe the attached image(s).";
+            fullPrompt = "Describe the attached image(s).";
         }
 
-        var jsonSchema = ExtractResponseSchema(req.GenerationConfig);
-        var result = await runner.RunAsync(new AgyRunRequest(prompt, model, JsonSchema: jsonSchema, Images: images), ct);
+        var (agyRequest, scopeHash, lastInputChainHash) = BuildGeminiAgyRequest(
+            req, model, fullPrompt, fullImages, ExtractResponseSchema(req.GenerationConfig), promptBuilder, matchStore, options);
+
+        var result = await runner.RunAsync(agyRequest, ct);
 
         if (!result.IsSuccess)
         {
-            await WriteGeminiErrorAsync(context, StatusCodes.Status502BadGateway,
-                result.ErrorMessage ?? "agy CLI returned an error.", "INTERNAL");
+            var (code, status) = MapGeminiError(result.ErrorKind);
+            if (result.RetryAfterSeconds is > 0 && code is StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable)
+            {
+                context.Response.Headers.RetryAfter = result.RetryAfterSeconds.Value.ToString();
+            }
+
+            await WriteGeminiErrorAsync(context, code, result.ErrorMessage ?? "agy CLI returned an error.", status);
             return;
+        }
+
+        if (scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(result.ConversationId))
+        {
+            var finalChainHash = ConversationMatchStore.AppendGeminiModelHash(lastInputChainHash, result.ResponseText);
+            matchStore.RecordTurn(scopeHash, finalChainHash, result.ConversationId);
+            context.Response.Headers["X-Conversation-Id"] = result.ConversationId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.WorkerId))
+        {
+            context.Response.Headers["X-Worker-Id"] = result.WorkerId;
         }
 
         var response = new GeminiGenerateContentResponse
@@ -207,7 +231,7 @@ public static class GeminiEndpoints
                     }
                 }
             ],
-            UsageMetadata = ToUsageMetadata(result.Usage, prompt, result.ResponseText),
+            UsageMetadata = ToUsageMetadata(result.Usage, fullPrompt, result.ResponseText),
             ModelVersion = model
         };
 
@@ -221,6 +245,8 @@ public static class GeminiEndpoints
         HttpContext context,
         IAgyCliRunner runner,
         PromptBuilder promptBuilder,
+        ConversationMatchStore matchStore,
+        AgyProxyOptions options,
         CancellationToken ct)
     {
         var req = await ReadJsonBodyAsync<GeminiGenerateContentRequest>(context, ct);
@@ -231,23 +257,24 @@ public static class GeminiEndpoints
             return;
         }
 
-        var prompt = promptBuilder.BuildFromGeminiRequest(req);
-        var images = PromptBuilder.ExtractGeminiImages(req);
-        if (string.IsNullOrWhiteSpace(prompt) && images.Count == 0)
+        var fullPrompt = promptBuilder.BuildFromGeminiRequest(req, startIndex: 0);
+        var fullImages = PromptBuilder.ExtractGeminiImages(req, startIndex: 0);
+        if (string.IsNullOrWhiteSpace(fullPrompt) && fullImages.Count == 0)
         {
             await WriteGeminiErrorAsync(context, StatusCodes.Status400BadRequest,
                 "Request must contain non-empty 'contents'.", "INVALID_ARGUMENT");
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(prompt))
+        if (string.IsNullOrWhiteSpace(fullPrompt))
         {
-            prompt = "Describe the attached image(s).";
+            fullPrompt = "Describe the attached image(s).";
         }
 
         var alt = context.Request.Query["alt"].ToString();
         var isSse = string.Equals(alt, "sse", StringComparison.OrdinalIgnoreCase);
-        var jsonSchema = ExtractResponseSchema(req.GenerationConfig);
+        var (agyRequest, scopeHash, lastInputChainHash) = BuildGeminiAgyRequest(
+            req, model, fullPrompt, fullImages, ExtractResponseSchema(req.GenerationConfig), promptBuilder, matchStore, options);
 
         if (isSse)
         {
@@ -265,9 +292,16 @@ public static class GeminiEndpoints
         var accumulated = new StringBuilder();
         var emittedAnyChunk = false;
         AgyTokenUsage? finalUsage = null;
+        string? resolvedConversationId = agyRequest.ConversationId;
+        var streamSucceeded = false;
 
-        await foreach (var evt in runner.StreamAsync(new AgyRunRequest(prompt, model, JsonSchema: jsonSchema, Images: images), ct))
+        await foreach (var evt in runner.StreamAsync(agyRequest, ct))
         {
+            if (!string.IsNullOrEmpty(evt.ConversationId))
+            {
+                resolvedConversationId = evt.ConversationId;
+            }
+
             if (evt.Usage is not null)
             {
                 finalUsage = evt.Usage;
@@ -275,6 +309,7 @@ public static class GeminiEndpoints
 
             if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
             {
+                streamSucceeded = true;
                 accumulated.Append(evt.TextDelta);
                 var chunk = new GeminiGenerateContentResponse
                 {
@@ -298,6 +333,7 @@ public static class GeminiEndpoints
             }
             else if (evt.Type == AgyEventType.Result)
             {
+                streamSucceeded = string.Equals(evt.Status, "SUCCESS", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.Status);
                 // If agy returned final response without prior deltas, emit it now
                 var remainingText = (!emittedAnyChunk && !string.IsNullOrEmpty(evt.FullResponse))
                     ? evt.FullResponse
@@ -323,7 +359,7 @@ public static class GeminiEndpoints
                             }
                         }
                     ],
-                    UsageMetadata = ToUsageMetadata(finalUsage, prompt, accumulated.ToString()),
+                    UsageMetadata = ToUsageMetadata(finalUsage, fullPrompt, accumulated.ToString()),
                     ModelVersion = model
                 };
 
@@ -332,8 +368,9 @@ public static class GeminiEndpoints
             }
             else if (evt.Type == AgyEventType.Error)
             {
+                var (errCode, errStatus) = MapGeminiError(evt.ErrorKind);
                 var errPayload = new GeminiErrorResponse(
-                    new GeminiErrorDetail(500, evt.ErrorMessage ?? "agy CLI stream error.", "INTERNAL"));
+                    new GeminiErrorDetail(errCode, evt.ErrorMessage ?? "agy CLI stream error.", errStatus));
                 var errJson = JsonSerializer.Serialize(errPayload, JsonOptions);
                 if (isSse)
                 {
@@ -347,6 +384,12 @@ public static class GeminiEndpoints
                 await context.Response.Body.FlushAsync(ct);
                 emittedAnyChunk = true;
             }
+        }
+
+        if (streamSucceeded && scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(resolvedConversationId))
+        {
+            var finalChainHash = ConversationMatchStore.AppendGeminiModelHash(lastInputChainHash, accumulated.ToString());
+            matchStore.RecordTurn(scopeHash, finalChainHash, resolvedConversationId);
         }
 
         if (!isSse)
@@ -428,7 +471,8 @@ public static class GeminiEndpoints
                 PromptTokenCount = usage.InputTokens,
                 CandidatesTokenCount = usage.OutputTokens,
                 TotalTokenCount = usage.TotalTokens,
-                ThoughtsTokenCount = usage.ThinkingTokens
+                ThoughtsTokenCount = usage.ThinkingTokens,
+                CachedContentTokenCount = usage.CacheReadTokens
             };
         }
 
@@ -440,6 +484,72 @@ public static class GeminiEndpoints
             CandidatesTokenCount = outputTokens,
             TotalTokenCount = promptTokens + outputTokens
         };
+    }
+
+    private static (AgyRunRequest Request, string? ScopeHash, string? LastInputChainHash) BuildGeminiAgyRequest(
+        GeminiGenerateContentRequest req,
+        string model,
+        string fullPrompt,
+        List<ImageAttachment> fullImages,
+        string? jsonSchema,
+        PromptBuilder promptBuilder,
+        ConversationMatchStore matchStore,
+        AgyProxyOptions options)
+    {
+        string? conversationId = null;
+        var prompt = fullPrompt;
+        var images = fullImages;
+        string? scopeHash = null;
+        string? lastInputChainHash = null;
+
+        if (options.EnableAutoConversationDelta && req.Contents is { Count: > 0 })
+        {
+            var sysInstruction = req.SystemInstruction ?? req.SystemInstructionSnake;
+            var sysText = PromptBuilder.ExtractPartsText(sysInstruction?.Parts);
+            scopeHash = ConversationMatchStore.ComputeScopeHash(model, sysText);
+            var chainHashes = ConversationMatchStore.ComputeGeminiChainHashes(req.Contents);
+            lastInputChainHash = chainHashes[^1];
+
+            var match = matchStore.FindLongestMatch(scopeHash, chainHashes);
+            if (match is not null)
+            {
+                conversationId = match.ConversationId;
+                var deltaPrompt = promptBuilder.BuildFromGeminiRequest(req, startIndex: match.MatchedMessageCount);
+                prompt = string.IsNullOrWhiteSpace(deltaPrompt) ? fullPrompt : deltaPrompt;
+                images = PromptBuilder.ExtractGeminiImages(req, startIndex: match.MatchedMessageCount);
+            }
+        }
+
+        var agyRequest = new AgyRunRequest(
+            Prompt: prompt,
+            Model: model,
+            ConversationId: conversationId,
+            JsonSchema: jsonSchema,
+            Images: images,
+            FallbackPrompt: conversationId is not null ? fullPrompt : null,
+            FallbackImages: conversationId is not null ? fullImages : null);
+
+        return (agyRequest, scopeHash, lastInputChainHash);
+    }
+
+    private static (int Code, string Status) MapGeminiError(AgyErrorKind? kind) =>
+        kind switch
+        {
+            AgyErrorKind.QuotaExceeded => (StatusCodes.Status429TooManyRequests, "RESOURCE_EXHAUSTED"),
+            AgyErrorKind.TransportUnavailable => (StatusCodes.Status503ServiceUnavailable, "UNAVAILABLE"),
+            _ => (StatusCodes.Status502BadGateway, "INTERNAL")
+        };
+
+    private static void EnsureRequestIdHeader(HttpContext context)
+    {
+        if (!context.Response.Headers.ContainsKey("X-Request-Id"))
+        {
+            var incoming = context.Request.Headers["X-Request-Id"].FirstOrDefault();
+            var requestId = !string.IsNullOrWhiteSpace(incoming)
+                ? incoming.Trim()
+                : $"req-{Guid.NewGuid():N}";
+            context.Response.Headers["X-Request-Id"] = requestId;
+        }
     }
 
     private static GeminiModelListResponse BuildGeminiModelList(IReadOnlyList<AgyModelDescriptor> models) =>

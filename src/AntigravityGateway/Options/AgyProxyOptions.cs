@@ -51,6 +51,17 @@ public sealed partial class AgyProxyOptions
     public int MaxFailoverAttempts { get; set; } = 3;
     public bool FallbackOnPinnedWorkerQuota { get; set; } = false;
 
+    /// <summary>
+    /// Automatically maps matching stateless OpenAI/Gemini message prefixes to existing agy conversations
+    /// so only new delta messages are sent on the same account. Full context is sent only on failover.
+    /// </summary>
+    public bool EnableAutoConversationDelta { get; set; } = true;
+
+    /// <summary>
+    /// Maximum number of conversation prefix entries retained in memory for auto-session matching.
+    /// </summary>
+    public int AutoConversationMaxEntries { get; set; } = 500;
+
     public string NormalizeModelName(string? requestedModel)
     {
         if (string.IsNullOrWhiteSpace(requestedModel))

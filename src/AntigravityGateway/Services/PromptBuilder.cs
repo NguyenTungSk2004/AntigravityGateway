@@ -8,11 +8,14 @@ namespace AntigravityGateway.Services;
 
 public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
 {
-    public string BuildFromGeminiRequest(GeminiGenerateContentRequest request)
+    public string BuildFromGeminiRequest(GeminiGenerateContentRequest request, int startIndex = 0)
     {
         var sb = new StringBuilder();
 
-        var contents = request.Contents ?? [];
+        var allContents = request.Contents ?? [];
+        var isDelta = startIndex > 0 && startIndex < allContents.Count;
+        var contents = isDelta ? allContents.Skip(startIndex).ToList() : allContents;
+
         if (contents.Count == 1 && IsUserOrEmptyRole(contents[0].Role))
         {
             sb.AppendLine(ExtractPartsText(contents[0].Parts));
@@ -42,13 +45,16 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
             sb.AppendLine("Respond as Assistant to the latest User message.");
         }
 
-        var sysInstruction = request.SystemInstruction ?? request.SystemInstructionSnake;
-        var sysText = ExtractPartsText(sysInstruction?.Parts);
-        if (!string.IsNullOrWhiteSpace(sysText))
+        if (!isDelta)
         {
-            sb.AppendLine();
-            sb.AppendLine("[System Instruction]");
-            sb.AppendLine(sysText);
+            var sysInstruction = request.SystemInstruction ?? request.SystemInstructionSnake;
+            var sysText = ExtractPartsText(sysInstruction?.Parts);
+            if (!string.IsNullOrWhiteSpace(sysText))
+            {
+                sb.AppendLine();
+                sb.AppendLine("[System Instruction]");
+                sb.AppendLine(sysText);
+            }
         }
 
         if (request.GenerationConfig is { } cfg)
@@ -71,13 +77,15 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
         return sb.ToString().Trim();
     }
 
-    public static List<ImageAttachment> ExtractGeminiImages(GeminiGenerateContentRequest request)
+    public static List<ImageAttachment> ExtractGeminiImages(GeminiGenerateContentRequest request, int startIndex = 0)
     {
         var images = new List<ImageAttachment>();
         if (request.Contents is null) return images;
 
-        foreach (var content in request.Contents)
+        var start = startIndex > 0 && startIndex < request.Contents.Count ? startIndex : 0;
+        for (var i = start; i < request.Contents.Count; i++)
         {
+            var content = request.Contents[i];
             if (content.Parts is null) continue;
             foreach (var part in content.Parts)
             {
@@ -92,39 +100,45 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
         return images;
     }
 
-    public string BuildFromOpenAiRequest(OpenAiChatCompletionRequest request)
+    public string BuildFromOpenAiRequest(OpenAiChatCompletionRequest request, int startIndex = 0)
     {
         var sb = new StringBuilder();
         var hasActiveTools = request.Tools is { Count: > 0 } && !IsToolChoiceNone(request.ToolChoice);
+
+        var messages = request.Messages ?? [];
+        var allNonSystem = messages
+            .Where(m => !string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var isDelta = startIndex > 0 && startIndex < allNonSystem.Count;
+        var nonSystem = isDelta ? allNonSystem.Skip(startIndex).ToList() : allNonSystem;
 
         if (hasActiveTools)
         {
             AppendToolProtocolHeader(sb, request.Tools!, request.ToolChoice);
         }
-        else
+        else if (!isDelta)
         {
             AppendSafetyHeader(sb);
         }
 
-        var messages = request.Messages ?? [];
-        var systemParts = messages
-            .Where(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
-            .Select(m => m.GetTextContent())
-            .Where(t => !string.IsNullOrWhiteSpace(t))
-            .ToList();
-
-        if (systemParts.Count > 0)
+        if (!isDelta)
         {
-            sb.AppendLine("[System Instruction]");
-            sb.AppendLine(string.Join("\n", systemParts));
-            sb.AppendLine();
-        }
+            var systemParts = messages
+                .Where(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.GetTextContent())
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .ToList();
 
-        var nonSystem = messages
-            .Where(m => !string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) &&
-                        !string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
-            .ToList();
+            if (systemParts.Count > 0)
+            {
+                sb.AppendLine("[System Instruction]");
+                sb.AppendLine(string.Join("\n", systemParts));
+                sb.AppendLine();
+            }
+        }
 
         if (nonSystem.Count == 1 && string.Equals(nonSystem[0].Role, "user", StringComparison.OrdinalIgnoreCase))
         {

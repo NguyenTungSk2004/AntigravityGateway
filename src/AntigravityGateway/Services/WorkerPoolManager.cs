@@ -8,7 +8,14 @@ namespace AntigravityGateway.Services;
 public sealed class WorkerSlot : IDisposable
 {
     private readonly object _stateLock = new();
+    private readonly Dictionary<string, (DateTimeOffset Until, string? LastError)> _modelCooldowns = new(StringComparer.OrdinalIgnoreCase);
     private int _activeRequests;
+    private long _totalRequests;
+    private long _totalInputTokens;
+    private long _totalOutputTokens;
+    private long _totalCacheReadTokens;
+    private long _quotaHitCount;
+    private DateTimeOffset? _lastQuotaHitAt;
     private DateTimeOffset? _cooldownUntil;
     private string? _lastError;
     private AgyErrorKind _lastErrorKind = AgyErrorKind.None;
@@ -25,17 +32,56 @@ public sealed class WorkerSlot : IDisposable
     public string Id => Options.Id;
     public int ActiveRequests => Volatile.Read(ref _activeRequests);
 
-    public bool IsInCooldown(DateTimeOffset now)
+    public bool IsInCooldown(DateTimeOffset now, string? model = null)
     {
         lock (_stateLock)
         {
-            if (_cooldownUntil is null) return false;
-            if (now >= _cooldownUntil.Value)
+            if (_cooldownUntil is not null)
             {
-                _cooldownUntil = null;
-                return false;
+                if (now >= _cooldownUntil.Value)
+                {
+                    _cooldownUntil = null;
+                }
+                else
+                {
+                    return true;
+                }
             }
-            return true;
+
+            if (!string.IsNullOrWhiteSpace(model) &&
+                _modelCooldowns.TryGetValue(model.Trim(), out var modelEntry))
+            {
+                if (now >= modelEntry.Until)
+                {
+                    _modelCooldowns.Remove(model.Trim());
+                }
+                else
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public (DateTimeOffset? Until, AgyErrorKind Kind, string? Reason) GetEffectiveCooldown(DateTimeOffset now, string? model = null)
+    {
+        lock (_stateLock)
+        {
+            if (_cooldownUntil is not null && now < _cooldownUntil.Value)
+            {
+                return (_cooldownUntil, _lastErrorKind, _lastError);
+            }
+
+            if (!string.IsNullOrWhiteSpace(model) &&
+                _modelCooldowns.TryGetValue(model.Trim(), out var modelEntry) &&
+                now < modelEntry.Until)
+            {
+                return (modelEntry.Until, AgyErrorKind.QuotaExceeded, modelEntry.LastError);
+            }
+
+            return (null, AgyErrorKind.None, null);
         }
     }
 
@@ -82,16 +128,54 @@ public sealed class WorkerSlot : IDisposable
             _cooldownUntil = now.Add(duration);
             _lastError = reason;
             _lastErrorKind = errorKind;
+            if (errorKind == AgyErrorKind.QuotaExceeded)
+            {
+                _quotaHitCount++;
+                _lastQuotaHitAt = now;
+            }
         }
     }
 
-    public void MarkHealthy()
+    public void MarkModelCooldown(string model, TimeSpan duration, string reason, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            MarkCooldown(duration, reason, now, AgyErrorKind.QuotaExceeded);
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _modelCooldowns[model.Trim()] = (now.Add(duration), reason);
+            _lastError = reason;
+            _lastErrorKind = AgyErrorKind.QuotaExceeded;
+            _quotaHitCount++;
+            _lastQuotaHitAt = now;
+        }
+    }
+
+    public void RecordUsage(int inputTokens, int outputTokens, int cacheReadTokens = 0)
+    {
+        Interlocked.Increment(ref _totalRequests);
+        if (inputTokens > 0) Interlocked.Add(ref _totalInputTokens, inputTokens);
+        if (outputTokens > 0) Interlocked.Add(ref _totalOutputTokens, outputTokens);
+        if (cacheReadTokens > 0) Interlocked.Add(ref _totalCacheReadTokens, cacheReadTokens);
+    }
+
+    public void MarkHealthy(string? model = null)
     {
         lock (_stateLock)
         {
             _cooldownUntil = null;
-            _lastError = null;
-            _lastErrorKind = AgyErrorKind.None;
+            if (!string.IsNullOrWhiteSpace(model))
+            {
+                _modelCooldowns.Remove(model.Trim());
+            }
+            if (_modelCooldowns.Count == 0)
+            {
+                _lastError = null;
+                _lastErrorKind = AgyErrorKind.None;
+            }
         }
     }
 
@@ -105,11 +189,35 @@ public sealed class WorkerSlot : IDisposable
                 _cooldownUntil = null;
             }
 
+            var expiredModels = _modelCooldowns
+                .Where(kv => now >= kv.Value.Until)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var key in expiredModels)
+            {
+                _modelCooldowns.Remove(key);
+            }
+
+            var modelSnapshots = _modelCooldowns.Count > 0
+                ? _modelCooldowns
+                    .OrderBy(kv => kv.Value.Until)
+                    .Select(kv => new ModelCooldownSnapshot(kv.Key, kv.Value.Until, kv.Value.LastError))
+                    .ToList()
+                : null;
+
             var status = !Options.Enabled
                 ? "disabled"
                 : coolingDown
                     ? "cooldown"
                     : "healthy";
+
+            var usage = new WorkerUsageMetrics(
+                TotalRequests: Interlocked.Read(ref _totalRequests),
+                TotalInputTokens: Interlocked.Read(ref _totalInputTokens),
+                TotalOutputTokens: Interlocked.Read(ref _totalOutputTokens),
+                TotalCacheReadTokens: Interlocked.Read(ref _totalCacheReadTokens),
+                QuotaHitCount: _quotaHitCount,
+                LastQuotaHitAt: _lastQuotaHitAt);
 
             return new WorkerStatusSnapshot(
                 Id: Options.Id,
@@ -119,7 +227,9 @@ public sealed class WorkerSlot : IDisposable
                 ActiveRequests: ActiveRequests,
                 MaxConcurrentRequests: Math.Max(1, Options.MaxConcurrentRequests),
                 CooldownUntil: coolingDown ? _cooldownUntil : null,
-                LastError: _lastError);
+                LastError: _lastError,
+                Usage: usage,
+                ModelCooldowns: modelSnapshots);
         }
     }
 
@@ -130,7 +240,9 @@ public sealed record WorkerSelectionResult(
     WorkerSlot? Slot,
     bool IsPinnedConversation,
     bool DroppedConversationPin,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    AgyErrorKind BlockingErrorKind = AgyErrorKind.None,
+    int? RetryAfterSeconds = null);
 
 public sealed class WorkerPoolManager : IDisposable
 {
@@ -201,7 +313,8 @@ public sealed class WorkerPoolManager : IDisposable
     public WorkerSelectionResult SelectWorker(
         string? conversationId,
         IReadOnlySet<string> excludedWorkerIds,
-        bool fallbackOnPinnedWorkerQuota)
+        bool fallbackOnPinnedWorkerQuota,
+        string? model = null)
     {
         var now = _timeProvider.GetUtcNow();
 
@@ -210,31 +323,36 @@ public sealed class WorkerPoolManager : IDisposable
             _conversationAffinity.TryGetValue(conversationId, out var pinnedWorkerId) &&
             _slotsById.TryGetValue(pinnedWorkerId, out var pinnedSlot))
         {
+            var (pinnedUntil, pinnedKind, pinnedReason) = pinnedSlot.GetEffectiveCooldown(now, model);
             if (pinnedSlot.Options.Enabled &&
                 !excludedWorkerIds.Contains(pinnedSlot.Id) &&
-                !pinnedSlot.IsInCooldown(now))
+                pinnedUntil is null)
             {
                 return new WorkerSelectionResult(pinnedSlot, IsPinnedConversation: true, DroppedConversationPin: false, ErrorMessage: null);
             }
 
             if (!fallbackOnPinnedWorkerQuota)
             {
-                var reason = pinnedSlot.IsInCooldown(now)
-                    ? $"Worker '{pinnedSlot.Id}' owning conversation '{conversationId}' is temporarily in cooldown until {pinnedSlot.CooldownUntil:HH:mm:ss} UTC ({pinnedSlot.LastError})."
+                var retryAfter = pinnedUntil is not null
+                    ? Math.Max(1, (int)Math.Ceiling((pinnedUntil.Value - now).TotalSeconds))
+                    : (int?)null;
+                var reason = pinnedUntil is not null
+                    ? $"Worker '{pinnedSlot.Id}' owning conversation '{conversationId}' is temporarily in cooldown until {pinnedUntil:HH:mm:ss} UTC ({pinnedReason})."
                     : $"Worker '{pinnedSlot.Id}' owning conversation '{conversationId}' is currently unavailable.";
-                return new WorkerSelectionResult(null, IsPinnedConversation: true, DroppedConversationPin: false, ErrorMessage: reason);
+                var blockingKind = pinnedKind != AgyErrorKind.None ? pinnedKind : AgyErrorKind.TransportUnavailable;
+                return new WorkerSelectionResult(null, IsPinnedConversation: true, DroppedConversationPin: false, ErrorMessage: reason, BlockingErrorKind: blockingKind, RetryAfterSeconds: retryAfter);
             }
 
             // Fallback allowed: pick another healthy worker and drop the old conversation pin
-            var fallback = SelectLeastBusyWorker(excludedWorkerIds, now);
+            var fallback = SelectLeastBusyWorker(excludedWorkerIds, now, model);
             if (fallback is not null)
             {
                 return new WorkerSelectionResult(fallback, IsPinnedConversation: false, DroppedConversationPin: true, ErrorMessage: null);
             }
         }
 
-        // 2. Normal least-busy + round-robin selection
-        var selected = SelectLeastBusyWorker(excludedWorkerIds, now);
+        // 2. Normal sticky-priority selection
+        var selected = SelectLeastBusyWorker(excludedWorkerIds, now, model);
         if (selected is not null)
         {
             return new WorkerSelectionResult(selected, IsPinnedConversation: false, DroppedConversationPin: false, ErrorMessage: null);
@@ -251,32 +369,57 @@ public sealed class WorkerPoolManager : IDisposable
             return new WorkerSelectionResult(transportProbe, IsPinnedConversation: false, DroppedConversationPin: droppedPin, ErrorMessage: null);
         }
 
-        var earliestCooldown = _slots
-            .Where(s => s.Options.Enabled && s.CooldownUntil is not null)
-            .Select(s => s.CooldownUntil!.Value)
-            .OrderBy(t => t)
+        var earliest = _slots
+            .Where(s => s.Options.Enabled)
+            .Select(s => s.GetEffectiveCooldown(now, model))
+            .Where(c => c.Until is not null)
+            .OrderBy(c => c.Until!.Value)
             .FirstOrDefault();
 
-        var errMsg = earliestCooldown != default
-            ? $"All configured agy workers are currently in cooldown or unavailable. Next worker recovers at {earliestCooldown:HH:mm:ss} UTC."
+        var earliestRetryAfter = earliest.Until is not null
+            ? Math.Max(1, (int)Math.Ceiling((earliest.Until.Value - now).TotalSeconds))
+            : (int?)null;
+
+        var errMsg = earliest.Until is not null
+            ? $"All configured agy workers are currently in cooldown or unavailable. Next worker recovers at {earliest.Until:HH:mm:ss} UTC."
             : "No enabled agy workers are available.";
 
-        return new WorkerSelectionResult(null, IsPinnedConversation: false, DroppedConversationPin: false, ErrorMessage: errMsg);
+        var effectiveBlockingKind = earliest.Kind != AgyErrorKind.None
+            ? earliest.Kind
+            : AgyErrorKind.TransportUnavailable;
+
+        return new WorkerSelectionResult(null, IsPinnedConversation: false, DroppedConversationPin: false, ErrorMessage: errMsg, BlockingErrorKind: effectiveBlockingKind, RetryAfterSeconds: earliestRetryAfter);
     }
 
-    public void MarkCooldown(string workerId, TimeSpan duration, string reason, AgyErrorKind errorKind = AgyErrorKind.QuotaExceeded)
+    public void MarkCooldown(string workerId, TimeSpan duration, string reason, AgyErrorKind errorKind = AgyErrorKind.QuotaExceeded, string? model = null)
     {
         if (_slotsById.TryGetValue(workerId, out var slot))
         {
-            slot.MarkCooldown(duration, reason, _timeProvider.GetUtcNow(), errorKind);
+            var now = _timeProvider.GetUtcNow();
+            if (errorKind == AgyErrorKind.QuotaExceeded && !string.IsNullOrWhiteSpace(model))
+            {
+                slot.MarkModelCooldown(model, duration, reason, now);
+            }
+            else
+            {
+                slot.MarkCooldown(duration, reason, now, errorKind);
+            }
         }
     }
 
-    public void MarkHealthy(string workerId)
+    public void MarkHealthy(string workerId, string? model = null)
     {
         if (_slotsById.TryGetValue(workerId, out var slot))
         {
-            slot.MarkHealthy();
+            slot.MarkHealthy(model);
+        }
+    }
+
+    public void RecordUsage(string workerId, int inputTokens, int outputTokens, int cacheReadTokens = 0)
+    {
+        if (_slotsById.TryGetValue(workerId, out var slot))
+        {
+            slot.RecordUsage(inputTokens, outputTokens, cacheReadTokens);
         }
     }
 
@@ -286,14 +429,14 @@ public sealed class WorkerPoolManager : IDisposable
         return _slots.Select(s => s.ToSnapshot(now)).ToList();
     }
 
-    private WorkerSlot? SelectLeastBusyWorker(IReadOnlySet<string> excludedWorkerIds, DateTimeOffset now)
+    private WorkerSlot? SelectLeastBusyWorker(IReadOnlySet<string> excludedWorkerIds, DateTimeOffset now, string? model = null)
     {
         var candidates = new List<WorkerSlot>(_slots.Count);
         foreach (var slot in _slots)
         {
             if (slot.Options.Enabled &&
                 !excludedWorkerIds.Contains(slot.Id) &&
-                !slot.IsInCooldown(now))
+                !slot.IsInCooldown(now, model))
             {
                 candidates.Add(slot);
             }

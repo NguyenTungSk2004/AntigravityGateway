@@ -148,6 +148,10 @@ public sealed class GeminiUsageMetadata
     [JsonPropertyName("thoughtsTokenCount")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int ThoughtsTokenCount { get; set; }
+
+    [JsonPropertyName("cachedContentTokenCount")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int CachedContentTokenCount { get; set; }
 }
 
 public sealed class GeminiModelListResponse

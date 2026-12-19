@@ -65,9 +65,12 @@ public static partial class OpenAiEndpoints
         HttpContext context,
         IAgyCliRunner runner,
         PromptBuilder promptBuilder,
+        ConversationMatchStore matchStore,
         IOptions<AgyProxyOptions> options,
         CancellationToken ct)
     {
+        EnsureRequestIdHeader(context);
+
         OpenAiChatCompletionRequest? req;
         try
         {
@@ -97,8 +100,52 @@ public static partial class OpenAiEndpoints
             return;
         }
 
-        var prompt = promptBuilder.BuildFromOpenAiRequest(req);
-        var images = req.Messages.SelectMany(m => m.ExtractImages()).ToList();
+        var fullPrompt = promptBuilder.BuildFromOpenAiRequest(req, startIndex: 0);
+        var fullImages = req.Messages.SelectMany(m => m.ExtractImages()).ToList();
+
+        string? conversationId = null;
+        var prompt = fullPrompt;
+        var images = fullImages;
+        string? scopeHash = null;
+        string? lastInputChainHash = null;
+
+        if (options.Value.EnableAutoConversationDelta)
+        {
+            var systemParts = req.Messages
+                .Where(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.GetTextContent())
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .ToList();
+            var nonSystem = req.Messages
+                .Where(m => !string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(m.Role, "developer", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (nonSystem.Count > 0)
+            {
+                scopeHash = ConversationMatchStore.ComputeScopeHash(model, string.Join("\n", systemParts));
+                var chainHashes = ConversationMatchStore.ComputeOpenAiChainHashes(nonSystem);
+                lastInputChainHash = chainHashes[^1];
+
+                var match = matchStore.FindLongestMatch(scopeHash, chainHashes);
+                if (match is not null)
+                {
+                    conversationId = match.ConversationId;
+                    prompt = promptBuilder.BuildFromOpenAiRequest(req, startIndex: match.MatchedMessageCount);
+                    images = nonSystem.Skip(match.MatchedMessageCount).SelectMany(m => m.ExtractImages()).ToList();
+                }
+            }
+        }
+
+        var agyRequest = new AgyRunRequest(
+            Prompt: prompt,
+            Model: model,
+            ConversationId: conversationId,
+            Images: images,
+            FallbackPrompt: conversationId is not null ? fullPrompt : null,
+            FallbackImages: conversationId is not null ? fullImages : null);
+
         var completionId = $"chatcmpl-{Guid.NewGuid():N}";
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -111,34 +158,58 @@ public static partial class OpenAiEndpoints
 
         if (!req.Stream)
         {
-            var result = await runner.RunAsync(new AgyRunRequest(prompt, model, Images: images), ct);
+            var result = await runner.RunAsync(agyRequest, ct);
             if (!result.IsSuccess)
             {
-                await WriteOpenAiErrorAsync(context, StatusCodes.Status502BadGateway,
+                await WriteOpenAiUpstreamErrorAsync(
+                    context,
+                    result.ErrorKind,
+                    result.RetryAfterSeconds,
                     result.ErrorMessage ?? "agy CLI returned an error.");
                 return;
             }
 
             var promptTokens = result.Usage?.InputTokens > 0
                 ? result.Usage.InputTokens
-                : PromptBuilder.EstimateTokens(prompt);
+                : PromptBuilder.EstimateTokens(fullPrompt);
             var completionTokens = result.Usage?.OutputTokens > 0
                 ? result.Usage.OutputTokens
                 : PromptBuilder.EstimateTokens(result.ResponseText);
+            var promptDetails = result.Usage?.CacheReadTokens > 0
+                ? new OpenAiPromptTokensDetails(result.Usage.CacheReadTokens)
+                : null;
 
             var responseMessage = new OpenAiResponseMessage("assistant", result.ResponseText);
             var finishReason = "stop";
+            string? recordedAssistantText = result.ResponseText;
+            List<OpenAiToolCall>? recordedToolCalls = null;
+
             if (hasTools)
             {
                 var parsed = OpenAiToolCallParser.Parse(result.ResponseText, allowedToolNames);
                 if (parsed.ToolCalls.Count > 0)
                 {
+                    recordedAssistantText = string.IsNullOrWhiteSpace(parsed.CleanContent) ? null : parsed.CleanContent;
+                    recordedToolCalls = parsed.ToolCalls;
                     responseMessage = new OpenAiResponseMessage(
                         "assistant",
-                        string.IsNullOrWhiteSpace(parsed.CleanContent) ? null : parsed.CleanContent,
+                        recordedAssistantText,
                         parsed.ToolCalls);
                     finishReason = "tool_calls";
                 }
+            }
+
+            if (scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(result.ConversationId))
+            {
+                var finalChainHash = ConversationMatchStore.AppendOpenAiAssistantHash(
+                    lastInputChainHash, recordedAssistantText, recordedToolCalls);
+                matchStore.RecordTurn(scopeHash, finalChainHash, result.ConversationId);
+                context.Response.Headers["X-Conversation-Id"] = result.ConversationId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.WorkerId))
+            {
+                context.Response.Headers["X-Worker-Id"] = result.WorkerId;
             }
 
             var response = new OpenAiChatCompletionResponse(
@@ -153,7 +224,7 @@ public static partial class OpenAiEndpoints
                         Message: responseMessage,
                         FinishReason: finishReason)
                 ],
-                Usage: new OpenAiUsage(promptTokens, completionTokens, promptTokens + completionTokens));
+                Usage: new OpenAiUsage(promptTokens, completionTokens, promptTokens + completionTokens, promptDetails));
 
             context.Response.StatusCode = StatusCodes.Status200OK;
             context.Response.ContentType = "application/json; charset=utf-8";
@@ -175,15 +246,28 @@ public static partial class OpenAiEndpoints
         if (hasTools)
         {
             var fullBuffer = new StringBuilder();
-            await foreach (var evt in runner.StreamAsync(new AgyRunRequest(prompt, model, Images: images), ct))
+            string? resolvedConversationId = conversationId;
+            var streamSucceeded = false;
+
+            await foreach (var evt in runner.StreamAsync(agyRequest, ct))
             {
+                if (!string.IsNullOrEmpty(evt.ConversationId))
+                {
+                    resolvedConversationId = evt.ConversationId;
+                }
+
                 if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
                 {
+                    streamSucceeded = true;
                     fullBuffer.Append(evt.TextDelta);
                 }
-                else if (evt.Type == AgyEventType.Result && fullBuffer.Length == 0 && !string.IsNullOrEmpty(evt.FullResponse))
+                else if (evt.Type == AgyEventType.Result)
                 {
-                    fullBuffer.Append(evt.FullResponse);
+                    streamSucceeded = string.Equals(evt.Status, "SUCCESS", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.Status);
+                    if (fullBuffer.Length == 0 && !string.IsNullOrEmpty(evt.FullResponse))
+                    {
+                        fullBuffer.Append(evt.FullResponse);
+                    }
                 }
             }
 
@@ -194,6 +278,16 @@ public static partial class OpenAiEndpoints
                     completionId, "chat.completion.chunk", created, model,
                     [new OpenAiChunkChoice(0, new OpenAiDelta(Content: parsed.CleanContent), null)]);
                 await WriteSseAsync(context.Response, JsonSerializer.Serialize(textChunk, JsonOptions), ct);
+            }
+
+            if (streamSucceeded && scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(resolvedConversationId))
+            {
+                var recordedContent = parsed.ToolCalls.Count > 0 && string.IsNullOrWhiteSpace(parsed.CleanContent)
+                    ? null
+                    : (parsed.ToolCalls.Count > 0 ? parsed.CleanContent : fullBuffer.ToString());
+                var finalChainHash = ConversationMatchStore.AppendOpenAiAssistantHash(
+                    lastInputChainHash, recordedContent, parsed.ToolCalls.Count > 0 ? parsed.ToolCalls : null);
+                matchStore.RecordTurn(scopeHash, finalChainHash, resolvedConversationId);
             }
 
             if (parsed.ToolCalls.Count > 0)
@@ -221,23 +315,45 @@ public static partial class OpenAiEndpoints
         }
 
         var emittedAnyText = false;
-        await foreach (var evt in runner.StreamAsync(new AgyRunRequest(prompt, model, Images: images), ct))
+        var streamedBuffer = new StringBuilder();
+        string? streamedConversationId = conversationId;
+        var streamedSucceeded = false;
+
+        await foreach (var evt in runner.StreamAsync(agyRequest, ct))
         {
+            if (!string.IsNullOrEmpty(evt.ConversationId))
+            {
+                streamedConversationId = evt.ConversationId;
+            }
+
             if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
             {
                 emittedAnyText = true;
+                streamedSucceeded = true;
+                streamedBuffer.Append(evt.TextDelta);
                 var deltaChunk = new OpenAiChatCompletionChunk(
                     completionId, "chat.completion.chunk", created, model,
                     [new OpenAiChunkChoice(0, new OpenAiDelta(Content: evt.TextDelta), null)]);
                 await WriteSseAsync(context.Response, JsonSerializer.Serialize(deltaChunk, JsonOptions), ct);
             }
-            else if (evt.Type == AgyEventType.Result && !emittedAnyText && !string.IsNullOrEmpty(evt.FullResponse))
+            else if (evt.Type == AgyEventType.Result)
             {
-                var fallbackChunk = new OpenAiChatCompletionChunk(
-                    completionId, "chat.completion.chunk", created, model,
-                    [new OpenAiChunkChoice(0, new OpenAiDelta(Content: evt.FullResponse), null)]);
-                await WriteSseAsync(context.Response, JsonSerializer.Serialize(fallbackChunk, JsonOptions), ct);
+                streamedSucceeded = string.Equals(evt.Status, "SUCCESS", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.Status);
+                if (!emittedAnyText && !string.IsNullOrEmpty(evt.FullResponse))
+                {
+                    streamedBuffer.Append(evt.FullResponse);
+                    var fallbackChunk = new OpenAiChatCompletionChunk(
+                        completionId, "chat.completion.chunk", created, model,
+                        [new OpenAiChunkChoice(0, new OpenAiDelta(Content: evt.FullResponse), null)]);
+                    await WriteSseAsync(context.Response, JsonSerializer.Serialize(fallbackChunk, JsonOptions), ct);
+                }
             }
+        }
+
+        if (streamedSucceeded && scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(streamedConversationId))
+        {
+            var finalChainHash = ConversationMatchStore.AppendOpenAiAssistantHash(lastInputChainHash, streamedBuffer.ToString());
+            matchStore.RecordTurn(scopeHash, finalChainHash, streamedConversationId);
         }
 
         var stopChunk = new OpenAiChatCompletionChunk(
@@ -436,7 +552,45 @@ public static partial class OpenAiEndpoints
         await response.Body.FlushAsync(ct);
     }
 
-    private static async Task WriteOpenAiErrorAsync(HttpContext context, int statusCode, string message)
+    private static void EnsureRequestIdHeader(HttpContext context)
+    {
+        if (!context.Response.Headers.ContainsKey("X-Request-Id"))
+        {
+            var incoming = context.Request.Headers["X-Request-Id"].FirstOrDefault();
+            var requestId = !string.IsNullOrWhiteSpace(incoming)
+                ? incoming.Trim()
+                : $"req-{Guid.NewGuid():N}";
+            context.Response.Headers["X-Request-Id"] = requestId;
+        }
+    }
+
+    private static Task WriteOpenAiUpstreamErrorAsync(
+        HttpContext context,
+        AgyErrorKind? errorKind,
+        int? retryAfterSeconds,
+        string message)
+    {
+        var (statusCode, type, code) = errorKind switch
+        {
+            AgyErrorKind.QuotaExceeded => (StatusCodes.Status429TooManyRequests, "rate_limit_error", "rate_limit_exceeded"),
+            AgyErrorKind.TransportUnavailable => (StatusCodes.Status503ServiceUnavailable, "server_error", "service_unavailable"),
+            _ => (StatusCodes.Status502BadGateway, "server_error", "upstream_error")
+        };
+
+        if (retryAfterSeconds is > 0 && statusCode is StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable)
+        {
+            context.Response.Headers.RetryAfter = retryAfterSeconds.Value.ToString();
+        }
+
+        return WriteOpenAiErrorAsync(context, statusCode, message, type, code);
+    }
+
+    private static async Task WriteOpenAiErrorAsync(
+        HttpContext context,
+        int statusCode,
+        string message,
+        string? type = null,
+        string? code = null)
     {
         context.Response.StatusCode = statusCode;
         context.Response.ContentType = "application/json; charset=utf-8";
@@ -445,7 +599,8 @@ public static partial class OpenAiEndpoints
             error = new
             {
                 message,
-                type = statusCode >= 500 ? "server_error" : "invalid_request_error"
+                type = type ?? (statusCode >= 500 ? "server_error" : "invalid_request_error"),
+                code
             }
         };
         await context.Response.WriteAsync(JsonSerializer.Serialize(payload, JsonOptions));

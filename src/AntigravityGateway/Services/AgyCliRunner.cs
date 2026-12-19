@@ -122,20 +122,29 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
         var maxAttempts = Math.Clamp(opts.MaxFailoverAttempts, 1, Math.Max(1, _pool.AllSlots.Count));
         var excludedWorkers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allowFallback = opts.FallbackOnPinnedWorkerQuota || !string.IsNullOrWhiteSpace(request.FallbackPrompt);
         string? lastError = null;
+        AgyErrorKind? lastErrorKind = null;
+        int? lastRetryAfterSeconds = null;
 
         for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             var selection = _pool.SelectWorker(
                 request.ConversationId,
                 excludedWorkers,
-                opts.FallbackOnPinnedWorkerQuota);
+                allowFallback,
+                request.Model);
 
             if (selection.Slot is null)
             {
+                var finalKind = selection.BlockingErrorKind != AgyErrorKind.None
+                    ? selection.BlockingErrorKind
+                    : lastErrorKind;
                 yield return new AgyStreamEvent(
                     AgyEventType.Error,
-                    ErrorMessage: selection.ErrorMessage ?? lastError ?? "No healthy agy worker is available.");
+                    ErrorMessage: selection.ErrorMessage ?? lastError ?? "No healthy agy worker is available.",
+                    ErrorKind: finalKind,
+                    RetryAfterSeconds: selection.RetryAfterSeconds ?? lastRetryAfterSeconds);
                 yield break;
             }
 
@@ -143,8 +152,17 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             var attemptRequest = request;
             if (selection.DroppedConversationPin)
             {
-                var rehydratedPrompt = _history.BuildRehydratedPrompt(request.ConversationId, request.Prompt);
-                attemptRequest = request with { ConversationId = null, Prompt = rehydratedPrompt };
+                var rehydratedPrompt = !string.IsNullOrWhiteSpace(request.FallbackPrompt)
+                    ? request.FallbackPrompt
+                    : _history.BuildRehydratedPrompt(request.ConversationId, request.Prompt);
+                var rehydratedImages = request.FallbackImages ?? request.Images;
+
+                attemptRequest = request with
+                {
+                    ConversationId = null,
+                    Prompt = rehydratedPrompt,
+                    Images = rehydratedImages
+                };
                 _logger.LogInformation(
                     "Failover re-hydrating conversation '{OldConversationId}' onto worker '{WorkerId}'.",
                     request.ConversationId, slot.Id);
@@ -155,6 +173,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             {
                 excludedWorkers.Add(slot.Id);
                 lastError = $"Worker '{slot.Id}' concurrency limit reached.";
+                lastErrorKind = AgyErrorKind.TransportUnavailable;
                 _logger.LogWarning("Worker '{WorkerId}' concurrency limit reached; attempting failover.", slot.Id);
                 continue;
             }
@@ -167,6 +186,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             var assistantText = new StringBuilder();
             string? resolvedConversationId = attemptRequest.ConversationId;
             string? fullResponse = null;
+            AgyTokenUsage? capturedUsage = null;
             var succeeded = false;
 
             try
@@ -194,23 +214,33 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
                             if (AgyErrorClassifier.IsRetryable(errKind))
                             {
-                                var cooldown = GetCooldownDuration(opts, errKind);
-                                _pool.MarkCooldown(slot.Id, cooldown, errMsg, errKind);
+                                var cooldown = errKind == AgyErrorKind.QuotaExceeded &&
+                                               AgyErrorClassifier.TryParseRetryAfter(errMsg, out var parsedRetry)
+                                    ? parsedRetry
+                                    : GetCooldownDuration(opts, errKind);
+                                _pool.MarkCooldown(slot.Id, cooldown, errMsg, errKind, request.Model);
                                 excludedWorkers.Add(slot.Id);
                                 lastError = errMsg;
+                                lastErrorKind = errKind;
+                                lastRetryAfterSeconds = Math.Max(1, (int)Math.Ceiling(cooldown.TotalSeconds));
 
                                 _logger.LogWarning(
-                                    "Worker '{WorkerId}' failed before first content delta ({ErrorKind}): {Error}. Cooldown {CooldownSeconds}s.",
-                                    slot.Id, errKind, errMsg, (int)cooldown.TotalSeconds);
+                                    "Worker '{WorkerId}' failed before first content delta ({ErrorKind}, model={Model}): {Error}. Cooldown {CooldownSeconds}s.",
+                                    slot.Id, errKind, request.Model, errMsg, (int)cooldown.TotalSeconds);
 
-                                if (!selection.IsPinnedConversation || opts.FallbackOnPinnedWorkerQuota)
+                                if (!selection.IsPinnedConversation || allowFallback)
                                 {
                                     shouldRetry = true;
                                     break;
                                 }
 
                                 // Pinned conversation with fallback disabled: surface the error clearly
-                                yield return new AgyStreamEvent(AgyEventType.Error, ErrorMessage: errMsg, WorkerId: slot.Id);
+                                yield return new AgyStreamEvent(
+                                    AgyEventType.Error,
+                                    ErrorMessage: errMsg,
+                                    WorkerId: slot.Id,
+                                    ErrorKind: errKind,
+                                    RetryAfterSeconds: lastRetryAfterSeconds);
                                 yield break;
                             }
 
@@ -219,7 +249,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                             {
                                 yield return buffered;
                             }
-                            yield return evt;
+                            yield return evt with { ErrorKind = errKind };
                             yield break;
                         }
 
@@ -230,7 +260,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                         {
                             hasFlushedContent = true;
                             succeeded = true;
-                            _pool.MarkHealthy(slot.Id);
+                            _pool.MarkHealthy(slot.Id, request.Model);
 
                             foreach (var buffered in preContentBuffer)
                             {
@@ -243,7 +273,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                             }
                             preContentBuffer.Clear();
 
-                            CaptureStreamEvent(evt, slot.Id, ref resolvedConversationId, ref fullResponse, assistantText);
+                            CaptureStreamEvent(evt, slot.Id, ref resolvedConversationId, ref fullResponse, ref capturedUsage, assistantText);
                             yield return evt;
                         }
                         else
@@ -253,7 +283,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                     }
                     else
                     {
-                        CaptureStreamEvent(evt, slot.Id, ref resolvedConversationId, ref fullResponse, assistantText);
+                        CaptureStreamEvent(evt, slot.Id, ref resolvedConversationId, ref fullResponse, ref capturedUsage, assistantText);
                         yield return evt;
                     }
                 }
@@ -275,10 +305,19 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
                     if (succeeded)
                     {
-                        var finalAssistantReply = !string.IsNullOrEmpty(fullResponse)
-                            ? fullResponse
-                            : assistantText.ToString();
-                        _history.RecordTurn(request.ConversationId, resolvedConversationId, request.Prompt, finalAssistantReply);
+                        _pool.RecordUsage(
+                            slot.Id,
+                            capturedUsage?.InputTokens ?? 0,
+                            capturedUsage?.OutputTokens ?? 0,
+                            capturedUsage?.CacheReadTokens ?? 0);
+
+                        if (string.IsNullOrWhiteSpace(request.FallbackPrompt))
+                        {
+                            var finalAssistantReply = !string.IsNullOrEmpty(fullResponse)
+                                ? fullResponse
+                                : assistantText.ToString();
+                            _history.RecordTurn(request.ConversationId, resolvedConversationId, request.Prompt, finalAssistantReply);
+                        }
                     }
 
                     yield break;
@@ -293,7 +332,9 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
         yield return new AgyStreamEvent(
             AgyEventType.Error,
-            ErrorMessage: lastError ?? "All agy worker failover attempts failed.");
+            ErrorMessage: lastError ?? "All agy worker failover attempts failed.",
+            ErrorKind: lastErrorKind,
+            RetryAfterSeconds: lastRetryAfterSeconds);
     }
 
     public async Task<AgyRunResult> RunAsync(AgyRunRequest request, CancellationToken ct)
@@ -303,6 +344,8 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
         string? workerId = null;
         string status = "SUCCESS";
         string? errorMessage = null;
+        AgyErrorKind? errorKind = null;
+        int? retryAfterSeconds = null;
         string? fullResponse = null;
         AgyTokenUsage? usage = null;
 
@@ -342,17 +385,27 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                     {
                         errorMessage = evt.ErrorMessage;
                     }
+                    if (evt.ErrorKind is not null)
+                    {
+                        errorKind = evt.ErrorKind;
+                    }
+                    if (evt.RetryAfterSeconds is not null)
+                    {
+                        retryAfterSeconds = evt.RetryAfterSeconds;
+                    }
                     break;
 
                 case AgyEventType.Error:
                     status = "ERROR";
                     errorMessage = evt.ErrorMessage ?? "Unknown agy CLI error.";
+                    errorKind = evt.ErrorKind;
+                    retryAfterSeconds = evt.RetryAfterSeconds;
                     break;
             }
         }
 
         var text = !string.IsNullOrEmpty(fullResponse) ? fullResponse : sb.ToString();
-        return new AgyRunResult(text, conversationId, status, usage, errorMessage, workerId);
+        return new AgyRunResult(text, conversationId, status, usage, errorMessage, workerId, errorKind, retryAfterSeconds);
     }
 
     public async Task<IReadOnlyList<AgyModelDescriptor>> ListModelsAsync(CancellationToken ct)
@@ -516,12 +569,18 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
         string workerId,
         ref string? resolvedConversationId,
         ref string? fullResponse,
+        ref AgyTokenUsage? capturedUsage,
         StringBuilder assistantText)
     {
         if (!string.IsNullOrEmpty(evt.ConversationId))
         {
             resolvedConversationId = evt.ConversationId;
             BindConversationIfPresent(evt.ConversationId, workerId);
+        }
+
+        if (evt.Usage is not null)
+        {
+            capturedUsage = evt.Usage;
         }
 
         if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
