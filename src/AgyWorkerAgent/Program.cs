@@ -21,6 +21,9 @@ var healthCacheLock = new SemaphoreSlim(1, 1);
 var cachedHealthOk = false;
 string? cachedAgyVersion = null;
 var healthCacheExpiry = DateTimeOffset.MinValue;
+var usageCacheLock = new SemaphoreSlim(1, 1);
+string? cachedUsageJson = null;
+var usageCacheExpiry = DateTimeOffset.MinValue;
 
 // Optional shared secret authentication for /internal/* endpoints
 if (!string.IsNullOrWhiteSpace(workerSecret))
@@ -84,6 +87,37 @@ app.MapGet("/internal/health", async (CancellationToken ct) =>
         activeRequests = Volatile.Read(ref activeRequests),
         agyVersion = cachedAgyVersion
     });
+});
+
+app.MapGet("/internal/usage", async (bool? refresh, CancellationToken ct) =>
+{
+    var forceRefresh = refresh == true;
+    if (forceRefresh || cachedUsageJson is null || DateTimeOffset.UtcNow >= usageCacheExpiry)
+    {
+        await usageCacheLock.WaitAsync(ct);
+        try
+        {
+            if (forceRefresh || cachedUsageJson is null || DateTimeOffset.UtcNow >= usageCacheExpiry)
+            {
+                var (ok, output) = await RunQuickCliAsync(cliPath, ["usage", "--json"], TimeSpan.FromSeconds(15), ct);
+                if (!ok || string.IsNullOrWhiteSpace(output))
+                {
+                    return Results.Json(
+                        new { error = string.IsNullOrWhiteSpace(output) ? "agy usage returned empty output." : output.Trim() },
+                        statusCode: StatusCodes.Status502BadGateway);
+                }
+
+                cachedUsageJson = output.Trim();
+                usageCacheExpiry = DateTimeOffset.UtcNow.AddSeconds(60);
+            }
+        }
+        finally
+        {
+            usageCacheLock.Release();
+        }
+    }
+
+    return Results.Content(cachedUsageJson, "application/json; charset=utf-8");
 });
 
 app.MapPost("/internal/stream", async (HttpContext context, WorkerStreamRequest req, CancellationToken ct) =>

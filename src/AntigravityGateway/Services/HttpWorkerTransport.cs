@@ -24,6 +24,11 @@ public interface IWorkerTransport
         string? responseText,
         string? conversationId,
         CancellationToken ct);
+    Task<AgyWorkerQuotaSnapshot> GetQuotaAsync(
+        AgyWorkerOptions worker,
+        bool forceRefresh,
+        CancellationToken ct) =>
+        Task.FromResult(AgyQuotaParser.Unavailable(worker.Id, DateTimeOffset.UtcNow, "Quota query not implemented by transport."));
 }
 
 public sealed class HttpWorkerTransport : IWorkerTransport
@@ -285,6 +290,40 @@ public sealed class HttpWorkerTransport : IWorkerTransport
         {
             _logger.LogWarning(ex, "Failed to fetch generated image for conversation {ConversationId} from worker '{WorkerId}'.", conversationId, worker.Id);
             return null;
+        }
+    }
+
+    public async Task<AgyWorkerQuotaSnapshot> GetQuotaAsync(AgyWorkerOptions worker, bool forceRefresh, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+            var client = _httpClientFactory.CreateClient(HttpClientName);
+            var url = forceRefresh
+                ? $"{worker.BaseUrl}/internal/usage?refresh=true"
+                : $"{worker.BaseUrl}/internal/usage";
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            AttachSecret(req, worker);
+
+            using var resp = await client.SendAsync(req, timeoutCts.Token);
+            var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var err = string.IsNullOrWhiteSpace(body)
+                    ? $"Worker returned HTTP {(int)resp.StatusCode} from /internal/usage."
+                    : $"HTTP {(int)resp.StatusCode}: {body.Trim()}";
+                return AgyQuotaParser.Unavailable(worker.Id, now, err);
+            }
+
+            return AgyQuotaParser.Parse(worker.Id, body, now);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to fetch quota from worker '{WorkerId}' at {BaseUrl}.", worker.Id, worker.BaseUrl);
+            return AgyQuotaParser.Unavailable(worker.Id, now, ex.Message);
         }
     }
 

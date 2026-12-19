@@ -20,6 +20,8 @@ public interface IAgyCliRunner
         string? conversationId,
         string? workerId,
         CancellationToken ct) => Task.FromResult<GeneratedImageData?>(null);
+    Task<IReadOnlyList<AgyWorkerQuotaSnapshot>> GetQuotaAsync(bool forceRefresh, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<AgyWorkerQuotaSnapshot>>([]);
     IReadOnlyList<WorkerStatusSnapshot> GetWorkerStatuses() => [];
 }
 
@@ -40,10 +42,13 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
     private readonly ILogger<AgyCliRunner> _logger;
     private readonly SemaphoreSlim _localConcurrencyGate;
     private readonly SemaphoreSlim _modelsCacheLock = new(1, 1);
+    private readonly SemaphoreSlim _quotaCacheLock = new(1, 1);
 
     private int _localActiveRequests;
     private IReadOnlyList<AgyModelDescriptor>? _cachedModels;
     private DateTimeOffset _modelsCacheExpiry = DateTimeOffset.MinValue;
+    private IReadOnlyList<AgyWorkerQuotaSnapshot>? _cachedQuota;
+    private DateTimeOffset _quotaCacheExpiry = DateTimeOffset.MinValue;
 
     public AgyCliRunner(
         IOptions<AgyProxyOptions> options,
@@ -609,9 +614,47 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             _ => TimeSpan.FromSeconds(Math.Max(5, opts.ErrorCooldownSeconds))
         };
 
+    public async Task<IReadOnlyList<AgyWorkerQuotaSnapshot>> GetQuotaAsync(bool forceRefresh, CancellationToken ct)
+    {
+        if (!forceRefresh && _cachedQuota is not null && DateTimeOffset.UtcNow < _quotaCacheExpiry)
+        {
+            return _cachedQuota;
+        }
+
+        await _quotaCacheLock.WaitAsync(ct);
+        try
+        {
+            if (!forceRefresh && _cachedQuota is not null && DateTimeOffset.UtcNow < _quotaCacheExpiry)
+            {
+                return _cachedQuota;
+            }
+
+            IReadOnlyList<AgyWorkerQuotaSnapshot> results;
+            if (!IsWorkerPoolActive)
+            {
+                results = [await _localTransport.GetQuotaAsync(LocalWorkerOptions, forceRefresh, ct)];
+            }
+            else
+            {
+                var enabledSlots = _pool.AllSlots.Where(s => s.Options.Enabled).ToList();
+                var tasks = enabledSlots.Select(s => _poolTransport.GetQuotaAsync(s.Options, forceRefresh, ct));
+                results = await Task.WhenAll(tasks);
+            }
+
+            _cachedQuota = results;
+            _quotaCacheExpiry = DateTimeOffset.UtcNow.AddSeconds(60);
+            return results;
+        }
+        finally
+        {
+            _quotaCacheLock.Release();
+        }
+    }
+
     public void Dispose()
     {
         _localConcurrencyGate.Dispose();
         _modelsCacheLock.Dispose();
+        _quotaCacheLock.Dispose();
     }
 }

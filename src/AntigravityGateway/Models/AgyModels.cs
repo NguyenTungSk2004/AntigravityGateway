@@ -81,6 +81,28 @@ public sealed record ModelCooldownSnapshot(
     DateTimeOffset CooldownUntil,
     string? LastError);
 
+public sealed record AgyQuotaBucket(
+    string Id,
+    string Name,
+    string Window,
+    double RemainingFraction,
+    double RemainingPercent,
+    DateTimeOffset? ResetTime = null,
+    string? Description = null);
+
+public sealed record AgyQuotaGroup(
+    string Name,
+    string? Description,
+    IReadOnlyList<AgyQuotaBucket> Buckets);
+
+public sealed record AgyWorkerQuotaSnapshot(
+    string WorkerId,
+    bool Available,
+    DateTimeOffset FetchedAt,
+    string? Description,
+    IReadOnlyList<AgyQuotaGroup> Groups,
+    string? Error = null);
+
 public sealed record WorkerStatusSnapshot(
     string Id,
     string BaseUrl,

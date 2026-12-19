@@ -32,5 +32,26 @@ public static class HealthEndpoints
         .WithTags("System")
         .WithName("HealthCheck")
         .WithSummary("Health check");
+
+        app.MapGet("/v1/quota", async (
+            bool? refresh,
+            IAgyCliRunner runner,
+            CancellationToken ct) =>
+        {
+            var forceRefresh = refresh == true;
+            var workers = await runner.GetQuotaAsync(forceRefresh, ct);
+            var statuses = runner.GetWorkerStatuses();
+
+            return Results.Ok(new
+            {
+                fetchedAt = DateTimeOffset.UtcNow,
+                mode = statuses.Count > 0 ? "worker-pool" : "local-cli",
+                workers
+            });
+        })
+        .WithTags("System")
+        .WithName("GetQuota")
+        .WithSummary("Account quota usage (agy usage --json)")
+        .WithDescription("Returns real remaining quota percentages and reset times from `agy usage --json` for each enabled worker (cached for 60s; pass `?refresh=true` to bypass cache).");
     }
 }

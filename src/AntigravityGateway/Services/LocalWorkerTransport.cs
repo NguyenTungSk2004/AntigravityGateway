@@ -224,6 +224,56 @@ public sealed partial class LocalWorkerTransport : IWorkerTransport
         return results;
     }
 
+    public async Task<AgyWorkerQuotaSnapshot> GetQuotaAsync(AgyWorkerOptions worker, bool forceRefresh, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = _options.Value.CliPath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true
+            };
+            startInfo.ArgumentList.Add("usage");
+            startInfo.ArgumentList.Add("--json");
+
+            using var proc = Process.Start(startInfo);
+            if (proc is null)
+            {
+                return AgyQuotaParser.Unavailable(worker.Id, now, $"Failed to start agy CLI at '{_options.Value.CliPath}'.");
+            }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+            var output = await stdoutTask;
+            var stderr = await stderrTask;
+
+            if (proc.ExitCode != 0 && string.IsNullOrWhiteSpace(output))
+            {
+                var err = string.IsNullOrWhiteSpace(stderr)
+                    ? $"agy usage exited with code {proc.ExitCode}."
+                    : stderr.Trim();
+                return AgyQuotaParser.Unavailable(worker.Id, now, err);
+            }
+
+            return AgyQuotaParser.Parse(worker.Id, output, now);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not fetch quota from local agy CLI.");
+            return AgyQuotaParser.Unavailable(worker.Id, now, ex.Message);
+        }
+    }
+
     public async Task<IReadOnlyList<AgyConversationSummary>> ListConversationsAsync(AgyWorkerOptions worker, int limit, CancellationToken ct)
     {
         var results = new List<AgyConversationSummary>();
