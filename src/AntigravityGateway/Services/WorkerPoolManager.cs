@@ -138,7 +138,6 @@ public sealed class WorkerPoolManager : IDisposable
     private readonly Dictionary<string, WorkerSlot> _slotsById = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _conversationAffinity = new(StringComparer.Ordinal);
     private readonly TimeProvider _timeProvider;
-    private int _roundRobinCursor;
 
     public WorkerPoolManager(IOptions<AgyProxyOptions> options, TimeProvider? timeProvider = null)
     {
@@ -305,14 +304,13 @@ public sealed class WorkerPoolManager : IDisposable
             return null;
         }
 
-        // Start scanning from a rotating cursor so ties in ActiveRequests distribute evenly
-        var startIdx = (int)(Interlocked.Increment(ref _roundRobinCursor) & 0x7FFFFFFF) % candidates.Count;
+        // Sticky priority failover: always prefer the first healthy worker (e.g. acc1 -> acc2 -> acc3)
+        // and only move to the next worker when the current one hits quota/cooldown or is busy.
         WorkerSlot? best = null;
         var bestActive = int.MaxValue;
 
-        for (var i = 0; i < candidates.Count; i++)
+        foreach (var candidate in candidates)
         {
-            var candidate = candidates[(startIdx + i) % candidates.Count];
             var active = candidate.ActiveRequests;
             if (active < bestActive)
             {
