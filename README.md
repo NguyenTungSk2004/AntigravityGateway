@@ -8,7 +8,7 @@
 [![ASP.NET Core](https://img.shields.io/badge/ASP.NET%20Core-Minimal%20API-512BD4?style=flat-square)](https://learn.microsoft.com/aspnet/core/)
 [![Docker](https://img.shields.io/badge/Docker-Multi--Account%20Pool-2496ED?style=flat-square&logo=docker&logoColor=white)](#-multi-account-docker-pool)
 [![Scalar](https://img.shields.io/badge/Docs-Scalar%20OpenAPI-000000?style=flat-square)](https://scalar.com/)
-[![Tests](https://img.shields.io/badge/Tests-29%20Passed-2ea44f?style=flat-square)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-45%20Passed-2ea44f?style=flat-square)](#development--testing)
 
 Expose local or Docker-isolated **Antigravity CLI (`agy`)** instances via standard **Gemini** and **OpenAI** REST/SSE endpoints—with automatic quota failover, context re-hydration, image generation/editing, and built-in **Scalar Docs + AI Chat UI**.
 
@@ -66,15 +66,23 @@ Server starts on **`http://localhost:5040`**:
 
 ---
 
-## Multi-Account Docker Pool
+## Multi-Account Docker Pool (Full Stack — Recommended)
 
-### 1. Build & Start Workers
+Deploy the entire stack (**`antigravity-gateway`** + **`agy-acc1..3`**) with Docker only — no .NET SDK required on the host.
+
+### 1. Create Environment File
+```powershell
+copy docker\.env.example docker\.env
+```
+*(Optional: change `WORKER_SECRET`, `GATEWAY_PORT`, or `DEFAULT_MODEL` in `docker/.env`.)*
+
+### 2. Build & Start Full Stack
 ```powershell
 docker compose -f docker/docker-compose.yml up -d --build
 ```
-Starts `agy-acc1` (`:5101`), `agy-acc2` (`:5102`), and `agy-acc3` (`:5103`) bound to `127.0.0.1` with persistent volumes under `docker/worker-data/` *(gitignored)*.
+Starts `agy-acc1` (`:5101`), `agy-acc2` (`:5102`), `agy-acc3` (`:5103`), and **`antigravity-gateway`** (`:5040`) on an internal Docker network (`agy-net`) with persistent volumes under `docker/worker-data/` and `docker/gateway-data/` *(both gitignored)*.
 
-### 2. Authenticate Each Container
+### 3. Authenticate Each Worker
 ```powershell
 docker exec -it agy-acc1 agy login --no-browser
 docker exec -it agy-acc2 agy login --no-browser
@@ -85,11 +93,12 @@ Verify status:
 docker exec -it agy-acc1 agy login --status
 ```
 
-### 3. Configure & Run Proxy
-Copy `docker/appsettings.pool.example.json` into `src/AntigravityGateway/appsettings.Development.json` *(gitignored)* and start `AntigravityGateway`:
-```powershell
-dotnet run --project src/AntigravityGateway
-```
+### 4. Open & Verify
+- Web UI: `http://localhost:5040/chat` · Scalar Docs: `http://localhost:5040/scalar/v1`
+- Health & pool metrics: `http://localhost:5040/health`
+- Real account quota (`agy usage --json`): `http://localhost:5040/v1/quota`
+
+> **Running the host proxy instead of the gateway container?** Copy `docker/appsettings.pool.example.json` into `src/AntigravityGateway/appsettings.Development.json` *(gitignored)* and run `dotnet run --project src/AntigravityGateway`.
 
 ---
 
@@ -129,6 +138,8 @@ Configure under `AgyProxy` in `src/AntigravityGateway/appsettings.json` (overrid
 | `ErrorCooldownSeconds` | `30` | Cooldown on connection/transport errors (auto-probed if no healthy worker remains) |
 | `MaxFailoverAttempts` | `3` | Max workers attempted per request |
 | `FallbackOnPinnedWorkerQuota` | `false` | Re-hydrates conversation history onto another worker when pinned worker fails |
+| `EnableAutoConversationDelta` | `true` | Maps matching stateless OpenAI/Gemini message prefixes to `agy --conversation` and sends delta turns on the same worker |
+| `AutoConversationMaxEntries` | `500` | Maximum LRU prefix entries kept in memory for auto-session matching |
 | `MaxConcurrentRequests` | `4` | Max concurrent processes in Local mode |
 | `RequestTimeoutSeconds` | `120` | Per-request timeout (`>= 180s` for image endpoints) |
 
@@ -158,7 +169,10 @@ Configure under `AgyProxy` in `src/AntigravityGateway/appsettings.json` (overrid
 | `POST/GET/DELETE` | `/api/sessions[/{sessionId}]` | Manage persistent sessions |
 | `POST` | `/api/sessions/{sessionId}/chat` · `/api/chat` | Chat reusing `agy --conversation` |
 | `GET/DELETE` | `/api/agy/conversations[/{id}]` | List or clean CLI conversations across workers |
-| `GET` | `/health` | Proxy mode, health, and per-worker status |
+| `GET` | `/health` | Proxy mode, health, per-worker usage metrics & per-model cooldowns |
+| `GET` | `/v1/quota` | Real account quota percentages & reset times from `agy usage --json` (60s cache; `?refresh=true` to bypass) |
+
+Upstream quota/transport failures return standard HTTP status codes and headers: `429` (`rate_limit_exceeded` / `RESOURCE_EXHAUSTED`), `503` (`service_unavailable` / `UNAVAILABLE`), `Retry-After`, and `X-Request-Id`.
 
 ---
 
@@ -249,9 +263,11 @@ dotnet test AntigravityGateway.slnx --verbosity normal
 AntigravityGateway/
 ├── AntigravityGateway.slnx
 ├── docker/
+│   ├── Dockerfile.gateway             # .NET 10 AntigravityGateway image
 │   ├── Dockerfile.worker              # .NET 10 + Linux agy CLI image
-│   ├── docker-compose.yml             # 3 isolated workers (acc1..3)
-│   └── appsettings.pool.example.json  # Pool config template
+│   ├── docker-compose.yml             # Full stack: gateway + 3 isolated workers (acc1..3)
+│   ├── .env.example                   # Environment template for one-command Docker deploy
+│   └── appsettings.pool.example.json  # Host-mode pool config template
 ├── src/
 │   ├── AntigravityGateway/
 │   │   ├── Endpoints/                 # GeminiEndpoints, OpenAiEndpoints, SessionEndpoints, HealthEndpoints
@@ -260,9 +276,10 @@ AntigravityGateway/
 │   │   ├── Options/                   # AgyProxyOptions, AgyWorkerOptions
 │   │   ├── Services/                  # AgyCliRunner (+IAgyCliRunner), HttpWorkerTransport (+IWorkerTransport),
 │   │   │                              # LocalWorkerTransport, WorkerPoolManager, AgyErrorClassifier,
-│   │   │                              # ConversationHistoryStore, AgyStreamParser, PromptBuilder, SessionStore
+│   │   │                              # AgyQuotaParser, ConversationMatchStore, ConversationHistoryStore,
+│   │   │                              # AgyStreamParser, PromptBuilder, SessionStore
 │   │   ├── wwwroot/                   # /chat UI & scalar-ai-widget.js
 │   │   └── Program.cs
 │   └── AgyWorkerAgent/                # Minimal HTTP worker running inside each Docker container
-└── tests/AntigravityGateway.Tests/           # 29 xUnit tests
+└── tests/AntigravityGateway.Tests/           # 45 xUnit tests
 ```

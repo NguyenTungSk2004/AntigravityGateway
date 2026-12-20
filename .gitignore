@@ -13,5 +13,6 @@ obj/
 **/sandbox-cwd/
 **/wwwroot/_generated/
 docker/worker-data/
+docker/gateway-data/
 docker/.env
 *.log

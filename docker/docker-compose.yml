@@ -14,8 +14,64 @@ x-worker-common: &worker-common
     timeout: 5s
     retries: 3
     start_period: 10s
+  networks:
+    - agy-net
 
 services:
+  antigravity-gateway:
+    image: antigravity-gateway:latest
+    container_name: antigravity-gateway
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-5040}:5040"
+    depends_on:
+      agy-acc1:
+        condition: service_healthy
+      agy-acc2:
+        condition: service_healthy
+      agy-acc3:
+        condition: service_healthy
+    environment:
+      - ASPNETCORE_URLS=http://+:5040
+      - AgyProxy__DefaultModel=${DEFAULT_MODEL:-gemini-4-hydrogen-medium}
+      - AgyProxy__UseWorkerPool=true
+      - AgyProxy__QuotaCooldownSeconds=${QUOTA_COOLDOWN_SECONDS:-120}
+      - AgyProxy__ErrorCooldownSeconds=${ERROR_COOLDOWN_SECONDS:-30}
+      - AgyProxy__MaxFailoverAttempts=${MAX_FAILOVER_ATTEMPTS:-3}
+      - AgyProxy__EnableAutoConversationDelta=${ENABLE_AUTO_CONVERSATION_DELTA:-true}
+      - AgyProxy__FallbackOnPinnedWorkerQuota=${FALLBACK_ON_PINNED_WORKER_QUOTA:-false}
+      # To enable client API key authentication, uncomment and set a strong key:
+      # - AgyProxy__ApiKeys__0=${GATEWAY_API_KEY}
+      - AgyProxy__Workers__0__Id=acc1
+      - AgyProxy__Workers__0__BaseUrl=http://agy-acc1:8080
+      - AgyProxy__Workers__0__ApiSecret=${WORKER_SECRET:-change-me-local-secret}
+      - AgyProxy__Workers__0__MaxConcurrentRequests=2
+      - AgyProxy__Workers__0__Enabled=true
+      - AgyProxy__Workers__1__Id=acc2
+      - AgyProxy__Workers__1__BaseUrl=http://agy-acc2:8080
+      - AgyProxy__Workers__1__ApiSecret=${WORKER_SECRET:-change-me-local-secret}
+      - AgyProxy__Workers__1__MaxConcurrentRequests=2
+      - AgyProxy__Workers__1__Enabled=true
+      - AgyProxy__Workers__2__Id=acc3
+      - AgyProxy__Workers__2__BaseUrl=http://agy-acc3:8080
+      - AgyProxy__Workers__2__ApiSecret=${WORKER_SECRET:-change-me-local-secret}
+      - AgyProxy__Workers__2__MaxConcurrentRequests=2
+      - AgyProxy__Workers__2__Enabled=true
+    volumes:
+      - ./gateway-data/sandbox-cwd:/app/sandbox-cwd
+      - ./gateway-data/generated:/app/wwwroot/_generated
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5040/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - agy-net
+
   agy-acc1:
     <<: *worker-common
     container_name: agy-acc1
@@ -45,3 +101,7 @@ services:
       - ./worker-data/acc3/gemini:/root/.gemini
       - ./worker-data/acc3/config:/root/.config
       - ./worker-data/acc3/local-share:/root/.local/share
+
+networks:
+  agy-net:
+    driver: bridge

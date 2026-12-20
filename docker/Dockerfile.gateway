@@ -1,0 +1,29 @@
+# Stage 1: Build AntigravityGateway (ASP.NET Core Minimal API)
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY src/AntigravityGateway/AntigravityGateway.csproj src/AntigravityGateway/
+RUN dotnet restore src/AntigravityGateway/AntigravityGateway.csproj
+
+COPY src/AntigravityGateway/ src/AntigravityGateway/
+RUN dotnet publish src/AntigravityGateway/AntigravityGateway.csproj -c Release -o /app/publish --no-restore
+
+# Stage 2: Runtime image
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ASPNETCORE_URLS=http://+:5040 \
+    ASPNETCORE_ENVIRONMENT=Production
+
+COPY --from=build /app/publish ./
+
+RUN mkdir -p /app/sandbox-cwd /app/wwwroot/_generated
+
+EXPOSE 5040
+
+ENTRYPOINT ["dotnet", "AntigravityGateway.dll"]

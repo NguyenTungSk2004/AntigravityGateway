@@ -4,6 +4,7 @@
 .vs/
 .vscode/
 docker/worker-data/
+docker/gateway-data/
 docker/.env
 **/sandbox-cwd/
 **/wwwroot/_generated/
