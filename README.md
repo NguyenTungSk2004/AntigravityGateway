@@ -53,7 +53,7 @@ flowchart LR
 
 ### Local Mode (Single Host Account)
 ```powershell
-git clone https://github.com/skteam2004/AntigravityGateway.git
+git clone https://github.com/NguyenTungSk2004/AntigravityGateway.git
 cd AntigravityGateway
 dotnet run --project src/AntigravityGateway
 ```
