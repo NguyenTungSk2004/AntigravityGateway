@@ -52,6 +52,11 @@ Docker builds and starts the complete stack on an isolated internal network (`ag
 - **`agy-acc2`** → `127.0.0.1:5102`
 - **`agy-acc3`** → `127.0.0.1:5103`
 
+> **Only 1 account?** Run the lightweight stack (`antigravity-gateway` + `agy-acc1` only):
+> - **Windows:** double-click `docker/start-1acc.bat`
+> - **CLI:** `docker compose -f docker/docker-compose.1acc.yml up -d --build`
+> Then sign in once with `docker exec -it agy-acc1 agy login --no-browser`.
+
 ### 3. Sign In Each Account
 
 ```bash
@@ -299,6 +304,8 @@ AntigravityGateway/
 │   ├── Dockerfile.gateway             # Multi-stage .NET 10 AntigravityGateway image
 │   ├── Dockerfile.worker              # Multi-stage .NET 10 + Linux agy CLI image
 │   ├── docker-compose.yml             # Full stack: gateway + 3 isolated workers (acc1..3)
+│   ├── docker-compose.1acc.yml        # Lightweight stack: gateway + 1 worker (acc1)
+│   ├── start-1acc.bat                 # Windows double-click launcher for 1-account stack
 │   ├── .env.example                   # Environment template for one-command deploy
 │   └── appsettings.pool.example.json  # Host-mode pool config template
 ├── src/
