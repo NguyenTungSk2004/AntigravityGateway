@@ -18,6 +18,9 @@ internal sealed class FakeAgyCliRunner : IAgyCliRunner
 {
     public List<AgyRunRequest> RecordedRequests { get; } = [];
     public int ActiveRequests => 0;
+    public List<string> DeletedConversations { get; } = [];
+    public TaskCompletionSource<string> ConversationDeleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public AgyErrorKind? FailWith { get; set; }
 
     public async IAsyncEnumerable<AgyStreamEvent> StreamAsync(
         AgyRunRequest request,
@@ -30,6 +33,11 @@ internal sealed class FakeAgyCliRunner : IAgyCliRunner
         await Task.Yield();
         yield return new AgyStreamEvent(AgyEventType.TextDelta, ConversationId: convId, TextDelta: "Hello ");
         await Task.Yield();
+        if (FailWith is { } streamFailure)
+        {
+            yield return new AgyStreamEvent(AgyEventType.Error, ErrorMessage: "simulated failure", ErrorKind: streamFailure);
+            yield break;
+        }
         yield return new AgyStreamEvent(AgyEventType.TextDelta, ConversationId: convId, TextDelta: "from agy!");
         yield return new AgyStreamEvent(
             AgyEventType.Result,
@@ -45,6 +53,11 @@ internal sealed class FakeAgyCliRunner : IAgyCliRunner
     {
         RecordedRequests.Add(request);
         var convId = request.ConversationId ?? "conv-fake-001";
+        if (FailWith is { } failure)
+        {
+            return Task.FromResult(new AgyRunResult(string.Empty, convId, "ERROR", null, "simulated failure", ErrorKind: failure));
+        }
+
         return Task.FromResult(new AgyRunResult(
             ResponseText: FixedResponseText ?? "Hello from agy!",
             ConversationId: convId,
@@ -71,8 +84,12 @@ internal sealed class FakeAgyCliRunner : IAgyCliRunner
         return Task.FromResult(items);
     }
 
-    public Task<bool> DeleteConversationAsync(string conversationId, CancellationToken ct) =>
-        Task.FromResult(conversationId == "conv-fake-001");
+    public Task<bool> DeleteConversationAsync(string conversationId, CancellationToken ct)
+    {
+        DeletedConversations.Add(conversationId);
+        ConversationDeleted.TrySetResult(conversationId);
+        return Task.FromResult(conversationId == "conv-fake-001");
+    }
 
     public Task<bool> CheckHealthAsync(CancellationToken ct) => Task.FromResult(true);
 
@@ -96,6 +113,7 @@ internal sealed class TestProxyFactory : WebApplicationFactory<Program>
 {
     private readonly string[] _apiKeys;
     public FakeAgyCliRunner FakeRunner { get; } = new();
+    public Action<AgyProxyOptions>? ConfigureOptions { get; init; }
 
     public TestProxyFactory(params string[] apiKeys)
     {
@@ -111,6 +129,7 @@ internal sealed class TestProxyFactory : WebApplicationFactory<Program>
             services.PostConfigure<AgyProxyOptions>(opts =>
             {
                 opts.ApiKeys = _apiKeys.ToList();
+                ConfigureOptions?.Invoke(opts);
             });
         });
     }

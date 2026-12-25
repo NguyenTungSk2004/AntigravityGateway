@@ -21,8 +21,8 @@ echo [OK] Containers are up!
 echo First time? Sign in your account with:
 echo     docker exec -it agy-acc1 agy login --no-browser
 echo.
-echo Chat UI : http://localhost:5040/chat
-echo Quota   : http://localhost:5040/v1/quota
-echo Health  : http://localhost:5040/health
+echo Chat UI : http://localhost:5045/chat
+echo Quota   : http://localhost:5045/v1/quota
+echo Health  : http://localhost:5045/health
 echo.
 pause

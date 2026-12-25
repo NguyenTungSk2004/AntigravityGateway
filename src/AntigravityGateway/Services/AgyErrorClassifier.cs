@@ -8,7 +8,8 @@ public enum AgyErrorKind
     QuotaExceeded,
     AuthFailed,
     TransportUnavailable,
-    NonRetryable
+    NonRetryable,
+    Timeout
 }
 
 public static partial class AgyErrorClassifier

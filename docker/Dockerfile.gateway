@@ -5,6 +5,7 @@ WORKDIR /src
 COPY src/AntigravityGateway/AntigravityGateway.csproj src/AntigravityGateway/
 RUN dotnet restore src/AntigravityGateway/AntigravityGateway.csproj
 
+COPY src/AgyWorkerAgent/LeanAgent.cs src/AgyWorkerAgent/
 COPY src/AntigravityGateway/ src/AntigravityGateway/
 RUN dotnet publish src/AntigravityGateway/AntigravityGateway.csproj -c Release -o /app/publish --no-restore
 

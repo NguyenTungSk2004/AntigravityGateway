@@ -10,14 +10,21 @@ public sealed record AgyRunRequest(
     int? TimeoutSeconds = null,
     IReadOnlyList<ImageAttachment>? Images = null,
     string? FallbackPrompt = null,
-    IReadOnlyList<ImageAttachment>? FallbackImages = null);
+    IReadOnlyList<ImageAttachment>? FallbackImages = null,
+    bool UseLeanAgent = false);
 
+/// <param name="InputTokens">Input tokens not served from cache; agy counts CacheReadTokens separately.</param>
+/// <param name="TotalTokens">InputTokens + OutputTokens as reported by agy, i.e. without CacheReadTokens.</param>
 public sealed record AgyTokenUsage(
     int InputTokens,
     int OutputTokens,
     int ThinkingTokens,
     int CacheReadTokens,
-    int TotalTokens);
+    int TotalTokens)
+{
+    /// <summary>Whole prompt size. OpenAI and Gemini both include cached tokens in their prompt count.</summary>
+    public int PromptTokens => InputTokens + CacheReadTokens;
+}
 
 public enum AgyEventType
 {

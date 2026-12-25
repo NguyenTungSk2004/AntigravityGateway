@@ -67,6 +67,7 @@ public static partial class OpenAiEndpoints
         PromptBuilder promptBuilder,
         ConversationMatchStore matchStore,
         IOptions<AgyProxyOptions> options,
+        ILoggerFactory loggerFactory,
         CancellationToken ct)
     {
         EnsureRequestIdHeader(context);
@@ -103,13 +104,21 @@ public static partial class OpenAiEndpoints
         var fullPrompt = promptBuilder.BuildFromOpenAiRequest(req, startIndex: 0);
         var fullImages = req.Messages.SelectMany(m => m.ExtractImages()).ToList();
 
+        var jsonSchema = options.Value.EnableJsonSchemaResponseFormat ? req.GetResponseJsonSchema() : null;
+        // Images are read with the CLI's own view_file tool and schemas are enforced with its finish tool.
+        var useLeanAgent = options.Value.UseLeanChatAgent && fullImages.Count == 0 && jsonSchema is null;
+
         string? conversationId = null;
         var prompt = fullPrompt;
         var images = fullImages;
         string? scopeHash = null;
         string? lastInputChainHash = null;
 
-        if (options.Value.EnableAutoConversationDelta)
+        // store: false is a single-use request. It never resumes nor registers a conversation, so the one it creates
+        // belongs to it alone and can be deleted afterwards.
+        var isSingleUse = req.Store == false;
+
+        if (options.Value.EnableAutoConversationDelta && !isSingleUse)
         {
             var systemParts = req.Messages
                 .Where(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) ||
@@ -124,11 +133,20 @@ public static partial class OpenAiEndpoints
 
             if (nonSystem.Count > 0)
             {
-                scopeHash = ConversationMatchStore.ComputeScopeHash(model, string.Join("\n", systemParts));
+                var systemText = string.Join("\n", systemParts);
                 var chainHashes = ConversationMatchStore.ComputeOpenAiChainHashes(nonSystem);
                 lastInputChainHash = chainHashes[^1];
 
+                scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, req.Tools, useLeanAgent);
                 var match = matchStore.FindLongestMatch(scopeHash, chainHashes);
+                if (match is null && !PromptBuilder.HasActiveTools(req))
+                {
+                    // tool_choice "none" may continue a conversation that knows the tools, but a conversation
+                    // started this way never received the schemas, so register it as one without tools.
+                    scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, leanAgent: useLeanAgent);
+                    match = matchStore.FindLongestMatch(scopeHash, chainHashes);
+                }
+
                 if (match is not null)
                 {
                     conversationId = match.ConversationId;
@@ -142,9 +160,14 @@ public static partial class OpenAiEndpoints
             Prompt: prompt,
             Model: model,
             ConversationId: conversationId,
+            JsonSchema: jsonSchema,
             Images: images,
             FallbackPrompt: conversationId is not null ? fullPrompt : null,
-            FallbackImages: conversationId is not null ? fullImages : null);
+            FallbackImages: conversationId is not null ? fullImages : null,
+            UseLeanAgent: useLeanAgent);
+
+        using var singleUseCleanup = new SingleUseConversationCleanup(
+            runner, loggerFactory.CreateLogger(nameof(SingleUseConversationCleanup)), isSingleUse);
 
         var completionId = $"chatcmpl-{Guid.NewGuid():N}";
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -159,6 +182,7 @@ public static partial class OpenAiEndpoints
         if (!req.Stream)
         {
             var result = await runner.RunAsync(agyRequest, ct);
+            singleUseCleanup.CreatedConversationId = result.ConversationId;
             if (!result.IsSuccess)
             {
                 await WriteOpenAiUpstreamErrorAsync(
@@ -169,8 +193,8 @@ public static partial class OpenAiEndpoints
                 return;
             }
 
-            var promptTokens = result.Usage?.InputTokens > 0
-                ? result.Usage.InputTokens
+            var promptTokens = result.Usage?.PromptTokens > 0
+                ? result.Usage.PromptTokens
                 : PromptBuilder.EstimateTokens(fullPrompt);
             var completionTokens = result.Usage?.OutputTokens > 0
                 ? result.Usage.OutputTokens
@@ -254,6 +278,13 @@ public static partial class OpenAiEndpoints
                 if (!string.IsNullOrEmpty(evt.ConversationId))
                 {
                     resolvedConversationId = evt.ConversationId;
+                    singleUseCleanup.CreatedConversationId = evt.ConversationId;
+                }
+
+                if (evt.Type == AgyEventType.Error)
+                {
+                    await WriteOpenAiStreamErrorAsync(context.Response, evt, ct);
+                    return;
                 }
 
                 if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
@@ -324,6 +355,13 @@ public static partial class OpenAiEndpoints
             if (!string.IsNullOrEmpty(evt.ConversationId))
             {
                 streamedConversationId = evt.ConversationId;
+                singleUseCleanup.CreatedConversationId = evt.ConversationId;
+            }
+
+            if (evt.Type == AgyEventType.Error)
+            {
+                await WriteOpenAiStreamErrorAsync(context.Response, evt, ct);
+                return;
             }
 
             if (evt.Type == AgyEventType.TextDelta && !string.IsNullOrEmpty(evt.TextDelta))
@@ -447,7 +485,8 @@ public static partial class OpenAiEndpoints
                 ct);
             if (!result.IsSuccess)
             {
-                await WriteOpenAiErrorAsync(context, StatusCodes.Status502BadGateway,
+                await WriteOpenAiErrorAsync(context,
+                    result.ErrorKind == AgyErrorKind.Timeout ? StatusCodes.Status504GatewayTimeout : StatusCodes.Status502BadGateway,
                     result.ErrorMessage ?? "agy CLI image generation failed.");
                 return;
             }
@@ -564,18 +603,33 @@ public static partial class OpenAiEndpoints
         }
     }
 
+    private static (int StatusCode, string Type, string Code) MapOpenAiError(AgyErrorKind? errorKind) =>
+        errorKind switch
+        {
+            AgyErrorKind.QuotaExceeded => (StatusCodes.Status429TooManyRequests, "rate_limit_error", "rate_limit_exceeded"),
+            AgyErrorKind.TransportUnavailable => (StatusCodes.Status503ServiceUnavailable, "server_error", "service_unavailable"),
+            AgyErrorKind.Timeout => (StatusCodes.Status504GatewayTimeout, "server_error", "timeout"),
+            _ => (StatusCodes.Status502BadGateway, "server_error", "upstream_error")
+        };
+
+    /// <summary>
+    /// Reports a failure after the SSE response has started (its 200 status is already sent), so a truncated
+    /// answer is not mistaken for a complete one.
+    /// </summary>
+    private static Task WriteOpenAiStreamErrorAsync(HttpResponse response, AgyStreamEvent evt, CancellationToken ct)
+    {
+        var (_, type, code) = MapOpenAiError(evt.ErrorKind);
+        var payload = new { error = new { message = evt.ErrorMessage ?? "agy CLI stream error.", type, code } };
+        return WriteSseAsync(response, JsonSerializer.Serialize(payload, JsonOptions), ct);
+    }
+
     private static Task WriteOpenAiUpstreamErrorAsync(
         HttpContext context,
         AgyErrorKind? errorKind,
         int? retryAfterSeconds,
         string message)
     {
-        var (statusCode, type, code) = errorKind switch
-        {
-            AgyErrorKind.QuotaExceeded => (StatusCodes.Status429TooManyRequests, "rate_limit_error", "rate_limit_exceeded"),
-            AgyErrorKind.TransportUnavailable => (StatusCodes.Status503ServiceUnavailable, "server_error", "service_unavailable"),
-            _ => (StatusCodes.Status502BadGateway, "server_error", "upstream_error")
-        };
+        var (statusCode, type, code) = MapOpenAiError(errorKind);
 
         if (retryAfterSeconds is > 0 && statusCode is StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable)
         {

@@ -39,6 +39,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
     private readonly LocalWorkerTransport _localTransport;
     private readonly IWorkerTransport _poolTransport;
     private readonly ConversationHistoryStore _history;
+    private readonly ConversationUsageTracker _usageTracker = new();
     private readonly ILogger<AgyCliRunner> _logger;
     private readonly SemaphoreSlim _localConcurrencyGate;
     private readonly SemaphoreSlim _modelsCacheLock = new(1, 1);
@@ -78,21 +79,73 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
         IsWorkerPoolActive ? _pool.GetSnapshots() : [];
 
     public IAsyncEnumerable<AgyStreamEvent> StreamAsync(AgyRunRequest request, CancellationToken ct) =>
-        IsWorkerPoolActive
-            ? StreamFromPoolAsync(request, ct)
-            : StreamLocalAsync(request, ct);
+        StreamWithTimeoutAsync(request, ct);
 
-    private async IAsyncEnumerable<AgyStreamEvent> StreamLocalAsync(
+    /// <summary>
+    /// Applies the request timeout and reports it as an <see cref="AgyErrorKind.Timeout"/> error event,
+    /// while a cancellation by the caller still propagates as <see cref="OperationCanceledException"/>.
+    /// </summary>
+    private async IAsyncEnumerable<AgyStreamEvent> StreamWithTimeoutAsync(
         AgyRunRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var opts = _options.Value;
-        var timeoutSeconds = Math.Max(5, request.TimeoutSeconds ?? opts.RequestTimeoutSeconds);
+        var timeoutSeconds = Math.Max(5, request.TimeoutSeconds ?? _options.Value.RequestTimeoutSeconds);
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         var effectiveCt = linkedCts.Token;
 
+        await using var events = (IsWorkerPoolActive
+            ? StreamFromPoolAsync(request, timeoutSeconds, ct, effectiveCt)
+            : StreamLocalAsync(request, timeoutSeconds, effectiveCt)).GetAsyncEnumerator(CancellationToken.None);
+
+        var sawResult = false;
+        while (true)
+        {
+            AgyStreamEvent? current = null;
+            var timedOut = false;
+            try
+            {
+                if (await events.MoveNextAsync())
+                {
+                    current = events.Current;
+                    sawResult |= current.Type == AgyEventType.Result;
+                }
+                else
+                {
+                    // The CLI may just stop at the deadline; without a result the text so far is incomplete.
+                    timedOut = !sawResult && effectiveCt.IsCancellationRequested && !ct.IsCancellationRequested;
+                }
+            }
+            catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                timedOut = true;
+            }
+
+            if (timedOut)
+            {
+                _logger.LogWarning("Request timed out after {TimeoutSeconds}s [model={Model}].", timeoutSeconds, request.Model);
+                yield return new AgyStreamEvent(
+                    AgyEventType.Error,
+                    ErrorMessage: $"The request timed out after {timeoutSeconds} seconds.",
+                    ErrorKind: AgyErrorKind.Timeout);
+                yield break;
+            }
+
+            if (current is null)
+            {
+                yield break;
+            }
+
+            yield return current;
+        }
+    }
+
+    private async IAsyncEnumerable<AgyStreamEvent> StreamLocalAsync(
+        AgyRunRequest request,
+        int timeoutSeconds,
+        [EnumeratorCancellation] CancellationToken effectiveCt)
+    {
         var acquired = await _localConcurrencyGate.WaitAsync(TimeSpan.FromSeconds(15), effectiveCt);
         if (!acquired)
         {
@@ -104,7 +157,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
         {
             await foreach (var evt in _localTransport.StreamAsync(LocalWorkerOptions, request, timeoutSeconds, effectiveCt))
             {
-                yield return evt;
+                yield return ToRequestUsage(evt, LocalWorkerOptions.Id, request.ConversationId);
             }
         }
         finally
@@ -116,15 +169,11 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
     private async IAsyncEnumerable<AgyStreamEvent> StreamFromPoolAsync(
         AgyRunRequest request,
-        [EnumeratorCancellation] CancellationToken ct)
+        int timeoutSeconds,
+        CancellationToken ct,
+        [EnumeratorCancellation] CancellationToken effectiveCt)
     {
         var opts = _options.Value;
-        var timeoutSeconds = Math.Max(5, request.TimeoutSeconds ?? opts.RequestTimeoutSeconds);
-
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linkedCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
-        var effectiveCt = linkedCts.Token;
-
         var maxAttempts = Math.Clamp(opts.MaxFailoverAttempts, 1, Math.Max(1, _pool.AllSlots.Count));
         var excludedWorkers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var allowFallback = opts.FallbackOnPinnedWorkerQuota || !string.IsNullOrWhiteSpace(request.FallbackPrompt);
@@ -199,10 +248,19 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
                 var preContentBuffer = new List<AgyStreamEvent>();
                 var hasFlushedContent = false;
 
-                await foreach (var evt in _poolTransport.StreamAsync(slot.Options, attemptRequest, timeoutSeconds, effectiveCt))
+                await foreach (var rawEvt in _poolTransport.StreamAsync(slot.Options, attemptRequest, timeoutSeconds, effectiveCt))
                 {
                     // If the caller explicitly canceled (clicked Stop / disconnected), propagate immediately
                     ct.ThrowIfCancellationRequested();
+
+                    // The transport reports our own timeout as a worker failure. Stop here so a healthy worker
+                    // is not put in cooldown and the request is not sent again to another account.
+                    if (rawEvt.Type == AgyEventType.Error)
+                    {
+                        effectiveCt.ThrowIfCancellationRequested();
+                    }
+
+                    var evt = ToRequestUsage(rawEvt, slot.Id, attemptRequest.ConversationId);
 
                     if (!hasFlushedContent)
                     {
@@ -342,6 +400,11 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             RetryAfterSeconds: lastRetryAfterSeconds);
     }
 
+    private AgyStreamEvent ToRequestUsage(AgyStreamEvent evt, string workerId, string? requestedConversationId) =>
+        evt is { Type: AgyEventType.Result, Usage: not null }
+            ? evt with { Usage = _usageTracker.ToRequestUsage(workerId, requestedConversationId, evt.ConversationId, evt.Usage) }
+            : evt;
+
     public async Task<AgyRunResult> RunAsync(AgyRunRequest request, CancellationToken ct)
     {
         var sb = new StringBuilder();
@@ -358,8 +421,9 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
         {
             conversationId ??= evt.ConversationId;
             workerId ??= evt.WorkerId;
-            if (evt.Usage is not null)
+            if (evt.Usage is not null || evt.Type == AgyEventType.Result)
             {
+                // The result decides, even when its usage is unknown: step usage covers a single model call only.
                 usage = evt.Usage;
             }
 
@@ -492,6 +556,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
 
     public async Task<bool> DeleteConversationAsync(string conversationId, CancellationToken ct)
     {
+        _usageTracker.Remove(conversationId);
         if (!IsWorkerPoolActive)
         {
             return await _localTransport.DeleteConversationAsync(LocalWorkerOptions, conversationId, ct);
@@ -583,7 +648,7 @@ public sealed class AgyCliRunner : IAgyCliRunner, IDisposable
             BindConversationIfPresent(evt.ConversationId, workerId);
         }
 
-        if (evt.Usage is not null)
+        if (evt.Usage is not null || evt.Type == AgyEventType.Result)
         {
             capturedUsage = evt.Usage;
         }

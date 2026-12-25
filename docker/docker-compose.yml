@@ -26,7 +26,7 @@ services:
       dockerfile: docker/Dockerfile.gateway
     restart: unless-stopped
     ports:
-      - "${GATEWAY_PORT:-5040}:5040"
+      - "${GATEWAY_PORT:-5045}:5040"
     depends_on:
       agy-acc1:
         condition: service_healthy
@@ -38,6 +38,7 @@ services:
       - ASPNETCORE_URLS=http://+:5040
       - AgyProxy__DefaultModel=${DEFAULT_MODEL:-gemini-4-hydrogen-medium}
       - AgyProxy__UseWorkerPool=true
+      - AgyProxy__RequestTimeoutSeconds=${REQUEST_TIMEOUT_SECONDS:-600}
       - AgyProxy__QuotaCooldownSeconds=${QUOTA_COOLDOWN_SECONDS:-120}
       - AgyProxy__ErrorCooldownSeconds=${ERROR_COOLDOWN_SECONDS:-30}
       - AgyProxy__MaxFailoverAttempts=${MAX_FAILOVER_ATTEMPTS:-3}

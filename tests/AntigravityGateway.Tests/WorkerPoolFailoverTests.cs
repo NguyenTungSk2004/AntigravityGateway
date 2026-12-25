@@ -189,7 +189,7 @@ public sealed class WorkerPoolFailoverTests
     }
 
     [Fact]
-    public async Task StreamAsync_DistributesNewRequestsAcrossWorkers()
+    public async Task StreamAsync_SequentialNewRequests_StickToFirstHealthyWorker()
     {
         var (runner, pool, transport) = CreatePoolRunner(workerCount: 3);
         using var _ = runner;
@@ -207,8 +207,8 @@ public sealed class WorkerPoolFailoverTests
             Assert.True(res.IsSuccess);
         }
 
-        var distinctWorkers = transport.Calls.Select(c => c.WorkerId).Distinct().ToList();
-        Assert.Equal(3, distinctWorkers.Count);
+        // Sticky priority: idle workers are not rotated, acc1 serves everything until it is busy or cooling down.
+        Assert.All(transport.Calls, c => Assert.Equal("acc1", c.WorkerId));
     }
 
     [Theory]

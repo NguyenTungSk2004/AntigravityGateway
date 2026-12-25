@@ -47,7 +47,7 @@ docker compose -f docker/docker-compose.yml up -d --build
 ```
 
 Docker builds and starts the complete stack on an isolated internal network (`agy-net`):
-- **`antigravity-gateway`** → `http://localhost:5040`
+- **`antigravity-gateway`** → `http://localhost:5045`
 - **`agy-acc1`** → `127.0.0.1:5101`
 - **`agy-acc2`** → `127.0.0.1:5102`
 - **`agy-acc3`** → `127.0.0.1:5103`
@@ -74,10 +74,10 @@ docker exec -it agy-acc1 agy login --status
 
 | URL | Purpose |
 | :--- | :--- |
-| `http://localhost:5040/chat` | Built-in AI Chat & Image Gen/Edit UI |
-| `http://localhost:5040/scalar/v1` | Interactive Scalar OpenAPI Docs |
-| `http://localhost:5040/health` | Pool health, per-worker usage metrics & model cooldowns |
-| `http://localhost:5040/v1/quota` | **Real account quota `%` & reset timestamps** (`agy usage --json`) |
+| `http://localhost:5045/chat` | Built-in AI Chat & Image Gen/Edit UI |
+| `http://localhost:5045/scalar/v1` | Interactive Scalar OpenAPI Docs |
+| `http://localhost:5045/health` | Pool health, per-worker usage metrics & model cooldowns |
+| `http://localhost:5045/v1/quota` | **Real account quota `%` & reset timestamps** (`agy usage --json`) |
 
 ---
 
@@ -86,7 +86,7 @@ docker exec -it agy-acc1 agy login --status
 | Capability | Details |
 | :--- | :--- |
 | **Drop-in OpenAI & Gemini API** | `/v1/chat/completions`, `/v1/images/generations`, `:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens`, Vision (`image_url` / `inlineData`), and OpenAI Tool Calling (`tools` / `tool_choice`). |
-| **Auto-Session (Delta Turns)** | Hashes stateless OpenAI/Gemini message prefixes into `agy --conversation <id>` via `ConversationMatchStore`. Sends **only new messages** on the same account and falls back to the full client prompt only on failover or history edits. |
+| **Auto-Session (Delta Turns)** | Hashes stateless OpenAI/Gemini message prefixes into `agy --conversation <id>` via `ConversationMatchStore`. Sends **only new messages** on the same account and falls back to the full client prompt only on failover, history edits or a changed tool list. Send `store: false` for single-use requests: they always start a new conversation, which is deleted afterwards. |
 | **Multi-Account Failover** | Sticky-priority routing (`acc1 → acc2 → acc3`) with pre-content buffering. On `429` quota, auth, or transport errors, seamlessly fails over to the next healthy worker before the first token. |
 | **Per-Model Quota Cooldown** | Exhausting quota on one model only cools down `(worker, model)` — other models on the same account keep working. Parses real `Retry-After` / reset hints from error messages. |
 | **Real Quota API (`GET /v1/quota`)** | Calls `agy usage --json` across all workers in parallel (60s TTL cache, `?refresh=true` to bypass) to return exact `remainingPercent`, `remainingFraction`, `window` (`5h`/`weekly`), and UTC `resetTime`. |
@@ -99,7 +99,7 @@ docker exec -it agy-acc1 agy login --status
 
 ```mermaid
 flowchart LR
-    Client["Client / SDK / Narrix Studio / /chat"] -->|"HTTP / SSE (:5040)"| GW["antigravity-gateway"]
+    Client["Client / SDK / Narrix Studio / /chat"] -->|"HTTP / SSE (:5045)"| GW["antigravity-gateway"]
     subgraph Net["Docker Network: agy-net"]
         GW -->|"Internal HTTP + X-Worker-Secret"| W1["agy-acc1 (:8080)"]
         GW -->|"Failover / Sticky Pool"| W2["agy-acc2 (:8080)"]
@@ -131,7 +131,8 @@ flowchart LR
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `WORKER_SECRET` | `change-me-local-secret` | Shared secret between `antigravity-gateway` and all workers |
-| `GATEWAY_PORT` | `5040` | Host port exposed for `antigravity-gateway` |
+| `GATEWAY_PORT` | `5045` | Host port exposed for `antigravity-gateway` (the container itself listens on `5040`) |
+| `REQUEST_TIMEOUT_SECONDS` | `600` | Per-request timeout; exceeding it returns `504` |
 | `DEFAULT_MODEL` | `gemini-4-hydrogen-medium` | Fallback model when request omits `model` |
 | `QUOTA_COOLDOWN_SECONDS` | `120` | Fallback cooldown on `429` if no reset hint is present |
 | `ERROR_COOLDOWN_SECONDS` | `30` | Cooldown on connection/transport failures |
@@ -148,7 +149,9 @@ flowchart LR
 | `UseWorkerPool` | `true` | Uses `Workers` when `true` and non-empty; forces host CLI when `false` |
 | `AutoConversationMaxEntries` | `500` | Max LRU prefix entries retained in memory for auto-session matching |
 | `MaxConcurrentRequests` | `4` | Max concurrent processes in Local mode |
-| `RequestTimeoutSeconds` | `120` | Per-request timeout (`>= 180s` recommended for image endpoints) |
+| `RequestTimeoutSeconds` | `600` | Per-request timeout; exceeding it returns `504` |
+| `UseLeanChatAgent` | `true` | Runs OpenAI chat requests without images on an agent without built-in tools or default system prompt, saving about 13K input tokens per new conversation |
+| `EnableJsonSchemaResponseFormat` | `false` | Passes OpenAI `response_format: json_schema` to `agy --json-schema`. Costs an extra model call per request |
 
 > **Enabling API key auth in Docker:** Uncomment `- AgyProxy__ApiKeys__0=${GATEWAY_API_KEY}` in `docker/docker-compose.yml` and set `GATEWAY_API_KEY` in `docker/.env`.
 
@@ -194,7 +197,7 @@ flowchart LR
 
 ### OpenAI Chat (`curl`)
 ```bash
-curl -X POST http://localhost:5040/v1/chat/completions \
+curl -X POST http://localhost:5045/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gemini-4-hydrogen-medium",
@@ -205,9 +208,9 @@ curl -X POST http://localhost:5040/v1/chat/completions \
 
 ### Real Quota Check (`curl`)
 ```bash
-curl http://localhost:5040/v1/quota
+curl http://localhost:5045/v1/quota
 # Force live refresh (bypass 60s cache)
-curl "http://localhost:5040/v1/quota?refresh=true"
+curl "http://localhost:5045/v1/quota?refresh=true"
 ```
 
 ### Google GenAI SDK (`@google/genai`)
@@ -216,7 +219,7 @@ import { GoogleGenAI } from "@google/genai";
 
 const ai = new GoogleGenAI({
   apiKey: "your-proxy-key",
-  httpOptions: { baseUrl: "http://localhost:5040" },
+  httpOptions: { baseUrl: "http://localhost:5045" },
 });
 
 const res = await ai.models.generateContent({
@@ -229,12 +232,12 @@ console.log(res.text);
 ### Image Generation & Editing (`curl`)
 ```bash
 # Generate
-curl -X POST http://localhost:5040/v1/images/generations \
+curl -X POST http://localhost:5045/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{ "prompt": "Fluffy cat by a sunny window", "size": "1:1", "response_format": "url" }'
 
 # Edit (Image-to-Image)
-curl -X POST http://localhost:5040/v1/images/generations \
+curl -X POST http://localhost:5045/v1/images/generations \
   -H "Content-Type: application/json" \
   -d '{ "prompt": "Move the same cat onto a green lawn", "source_image_url": "/_generated/<file>.jpg", "response_format": "url" }'
 ```
@@ -250,7 +253,7 @@ curl -X POST http://localhost:5040/v1/images/generations \
     {
       "id": "gemini-4-hydrogen-medium",
       "name": "Gemini 4 Hydrogen (Medium)",
-      "url": "http://localhost:5040/v1/chat/completions",
+      "url": "http://localhost:5045/v1/chat/completions",
       "vision": true
     }
   ]
@@ -263,8 +266,8 @@ curl -X POST http://localhost:5040/v1/images/generations \
 
 - **Can I delete the `docker/` folder after starting containers?**
   No — `docker/worker-data/` stores your persistent OAuth login sessions and `docker/gateway-data/` stores generated images & runtime state. Keep the `docker/` folder (you can safely remove `src/` and `tests/` once images are built if you always start with `--no-build`).
-- **Port `5040` is already in use on Windows?**
-  Set `GATEWAY_PORT=5045` in `docker/.env` and restart with `docker compose -f docker/docker-compose.yml up -d`.
+- **Port `5045` is already in use?**
+  Set another `GATEWAY_PORT` in `docker/.env` (avoid `5040` on Windows, it is used by the CDPSvc service) and restart with `docker compose -f docker/docker-compose.yml up -d`.
 - **How do I update after pulling new code?**
   ```bash
   git pull

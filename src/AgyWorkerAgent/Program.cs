@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgyWorkerAgent;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -13,6 +14,7 @@ var useSandboxFlag = !string.Equals(Environment.GetEnvironmentVariable("AGY_USE_
 var workerSecret = Environment.GetEnvironmentVariable("WORKER_SECRET");
 
 Directory.CreateDirectory(workDir);
+LeanAgent.Install(workDir);
 
 var app = builder.Build();
 
@@ -187,6 +189,12 @@ app.MapPost("/internal/stream", async (HttpContext context, WorkerStreamRequest 
         {
             startInfo.ArgumentList.Add("--model");
             startInfo.ArgumentList.Add(req.Model);
+        }
+
+        if (req.LeanAgent)
+        {
+            startInfo.ArgumentList.Add("--agent");
+            startInfo.ArgumentList.Add(LeanAgent.Name);
         }
 
         if (!string.IsNullOrWhiteSpace(req.ConversationId))
@@ -533,7 +541,8 @@ public sealed record WorkerStreamRequest(
     string? ConversationId = null,
     string? JsonSchema = null,
     int? TimeoutSeconds = null,
-    IReadOnlyList<WorkerImageAttachment>? Images = null);
+    IReadOnlyList<WorkerImageAttachment>? Images = null,
+    bool LeanAgent = false);
 
 public sealed record WorkerModelItem(string Id, string DisplayName);
 

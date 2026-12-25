@@ -20,9 +20,28 @@ public sealed class ConversationMatchStore
         _maxEntries = Math.Max(10, options.Value.AutoConversationMaxEntries);
     }
 
-    public static string ComputeScopeHash(string model, string? systemInstruction)
+    /// <param name="tools">
+    /// Tools whose schemas the conversation was started with. Resumed turns do not repeat the schemas,
+    /// so a different tool list must map to a different conversation.
+    /// </param>
+    /// <param name="leanAgent">Whether the conversation runs on the lean agent; a conversation never changes agent.</param>
+    public static string ComputeScopeHash(
+        string model,
+        string? systemInstruction,
+        IReadOnlyList<OpenAiTool>? tools = null,
+        bool leanAgent = false)
     {
         var input = $"{model.Trim().ToLowerInvariant()}\n{systemInstruction?.Trim() ?? string.Empty}";
+        if (tools is { Count: > 0 })
+        {
+            input += $"\n[tools:{Sha256Hex(JsonSerializer.Serialize(tools))}]";
+        }
+
+        if (leanAgent)
+        {
+            input += "\n[lean]";
+        }
+
         return Sha256Hex(input);
     }
 

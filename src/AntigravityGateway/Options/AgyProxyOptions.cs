@@ -30,7 +30,7 @@ public sealed partial class AgyProxyOptions
     public List<string> AllowedOrigins { get; set; } = ["*"];
     public string SandboxWorkingDirectory { get; set; } = "sandbox-cwd";
     public int MaxConcurrentRequests { get; set; } = 4;
-    public int RequestTimeoutSeconds { get; set; } = 120;
+    public int RequestTimeoutSeconds { get; set; } = 600;
     public bool UseSandboxFlag { get; set; } = true;
     public string ChatOnlySystemPrompt { get; set; } =
         "You are a helpful AI assistant. Respond with text only. Do not attempt to read/write files or execute shell commands.";
@@ -61,6 +61,19 @@ public sealed partial class AgyProxyOptions
     /// Maximum number of conversation prefix entries retained in memory for auto-session matching.
     /// </summary>
     public int AutoConversationMaxEntries { get; set; } = 500;
+
+    /// <summary>
+    /// Passes OpenAI <c>response_format: json_schema</c> to <c>agy --json-schema</c>. Off by default: measured on
+    /// 2026-12-25, the CLI made a second model call to force its "finish" tool, resending the whole context,
+    /// and the response text contained the plain answer followed by the JSON.
+    /// </summary>
+    public bool EnableJsonSchemaResponseFormat { get; set; }
+
+    /// <summary>
+    /// Runs OpenAI chat requests without images on a custom agent that has no built-in tools or default system prompt.
+    /// Saves about 13K input tokens per new conversation.
+    /// </summary>
+    public bool UseLeanChatAgent { get; set; } = true;
 
     public string NormalizeModelName(string? requestedModel)
     {

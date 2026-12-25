@@ -109,7 +109,9 @@ public static class SessionEndpoints
                 var result = await runner.RunAsync(runReq, ct);
                 if (!result.IsSuccess)
                 {
-                    context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    context.Response.StatusCode = result.ErrorKind == AgyErrorKind.Timeout
+                        ? StatusCodes.Status504GatewayTimeout
+                        : StatusCodes.Status502BadGateway;
                     await context.Response.WriteAsJsonAsync(new { error = result.ErrorMessage ?? "agy CLI error." }, ct);
                     return;
                 }
@@ -156,7 +158,9 @@ public static class SessionEndpoints
                 var result = await runner.RunAsync(runReq, ct);
                 if (!result.IsSuccess)
                 {
-                    context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    context.Response.StatusCode = result.ErrorKind == AgyErrorKind.Timeout
+                        ? StatusCodes.Status504GatewayTimeout
+                        : StatusCodes.Status502BadGateway;
                     await context.Response.WriteAsJsonAsync(new { error = result.ErrorMessage ?? "agy CLI error." }, ct);
                     return;
                 }

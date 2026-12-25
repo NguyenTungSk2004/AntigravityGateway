@@ -25,4 +25,8 @@
     <Watch Remove="sandbox-cwd\**" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\AgyWorkerAgent\LeanAgent.cs" Link="Services\LeanAgent.cs" />
+  </ItemGroup>
+
 </Project>

@@ -521,6 +521,13 @@ public sealed partial class LocalWorkerTransport : IWorkerTransport
             startInfo.ArgumentList.Add(request.Model);
         }
 
+        if (request.UseLeanAgent)
+        {
+            AgyWorkerAgent.LeanAgent.Install(workingDir);
+            startInfo.ArgumentList.Add("--agent");
+            startInfo.ArgumentList.Add(AgyWorkerAgent.LeanAgent.Name);
+        }
+
         if (!string.IsNullOrWhiteSpace(request.ConversationId))
         {
             startInfo.ArgumentList.Add("--conversation");

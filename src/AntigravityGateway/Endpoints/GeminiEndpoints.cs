@@ -302,7 +302,7 @@ public static class GeminiEndpoints
                 resolvedConversationId = evt.ConversationId;
             }
 
-            if (evt.Usage is not null)
+            if (evt.Usage is not null || evt.Type == AgyEventType.Result)
             {
                 finalUsage = evt.Usage;
             }
@@ -468,9 +468,9 @@ public static class GeminiEndpoints
         {
             return new GeminiUsageMetadata
             {
-                PromptTokenCount = usage.InputTokens,
+                PromptTokenCount = usage.PromptTokens,
                 CandidatesTokenCount = usage.OutputTokens,
-                TotalTokenCount = usage.TotalTokens,
+                TotalTokenCount = usage.TotalTokens + usage.CacheReadTokens,
                 ThoughtsTokenCount = usage.ThinkingTokens,
                 CachedContentTokenCount = usage.CacheReadTokens
             };
@@ -537,6 +537,7 @@ public static class GeminiEndpoints
         {
             AgyErrorKind.QuotaExceeded => (StatusCodes.Status429TooManyRequests, "RESOURCE_EXHAUSTED"),
             AgyErrorKind.TransportUnavailable => (StatusCodes.Status503ServiceUnavailable, "UNAVAILABLE"),
+            AgyErrorKind.Timeout => (StatusCodes.Status504GatewayTimeout, "DEADLINE_EXCEEDED"),
             _ => (StatusCodes.Status502BadGateway, "INTERNAL")
         };
 
