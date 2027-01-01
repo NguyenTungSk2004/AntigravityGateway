@@ -442,7 +442,7 @@ public sealed class OpenAiRequestOptionTests
     }
 
     [Fact]
-    public async Task LeanAgent_IsUsedForTextOnly_AndAnImageStartsANewConversation()
+    public async Task LeanAgent_MatchesTheRequest_AndAnImageStartsANewConversation()
     {
         using var factory = new TestProxyFactory();
         using var client = factory.CreateClient();
@@ -461,10 +461,10 @@ public sealed class OpenAiRequestOptionTests
         }
 
         await client.PostAsJsonAsync("/v1/chat/completions", Request());
-        Assert.True(factory.FakeRunner.RecordedRequests[^1].UseLeanAgent);
+        Assert.Equal("gateway-chat", factory.FakeRunner.RecordedRequests[^1].Agent);
 
         var text = await Send("Next");
-        Assert.True(text.UseLeanAgent);
+        Assert.Equal("gateway-chat", text.Agent);
         Assert.Equal("conv-fake-001", text.ConversationId);
 
         var image = await Send(new object[]
@@ -472,7 +472,7 @@ public sealed class OpenAiRequestOptionTests
             new { type = "text", text = "Next" },
             new { type = "image_url", image_url = new { url = "data:image/png;base64,iVBORw0KGgo=" } }
         });
-        Assert.False(image.UseLeanAgent);
+        Assert.Equal("gateway-vision", image.Agent);
         Assert.Null(image.ConversationId);
     }
 
@@ -484,7 +484,7 @@ public sealed class OpenAiRequestOptionTests
 
         await client.PostAsJsonAsync("/v1/chat/completions", Request());
 
-        Assert.False(factory.FakeRunner.RecordedRequests[^1].UseLeanAgent);
+        Assert.Null(factory.FakeRunner.RecordedRequests[^1].Agent);
     }
 
     [Fact]
@@ -496,15 +496,33 @@ public sealed class OpenAiRequestOptionTests
             AgyWorkerAgent.LeanAgent.Install(workDir);
             AgyWorkerAgent.LeanAgent.Install(workDir);
 
-            var file = Assert.Single(Directory.GetFiles(Path.Combine(workDir, ".agents", "agents")));
-            var content = File.ReadAllText(file);
-            Assert.Equal("gateway-chat.md", Path.GetFileName(file));
+            var files = Directory.GetFiles(Path.Combine(workDir, ".agents", "agents")).Select(Path.GetFileName).Order();
+            Assert.Equal(["gateway-chat.md", "gateway-image.md", "gateway-vision.md"], files);
+            var content = File.ReadAllText(Path.Combine(workDir, ".agents", "agents", "gateway-chat.md"));
             Assert.StartsWith("---\nname: gateway-chat\n", content);
             Assert.Contains("excludeDefaultComponents: true", content);
         }
         finally
         {
             Directory.Delete(workDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LeanAgent_CanBeInstalledByConcurrentRequests()
+    {
+        for (var round = 0; round < 20; round++)
+        {
+            var workDir = Directory.CreateTempSubdirectory("lean-agent-").FullName;
+            try
+            {
+                Parallel.For(0, 16, _ => AgyWorkerAgent.LeanAgent.Install(workDir));
+                Assert.Equal(3, Directory.GetFiles(Path.Combine(workDir, ".agents", "agents")).Length);
+            }
+            finally
+            {
+                Directory.Delete(workDir, recursive: true);
+            }
         }
     }
 

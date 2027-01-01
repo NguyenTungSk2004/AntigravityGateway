@@ -61,7 +61,7 @@ public sealed class HttpWorkerTransport : IWorkerTransport
             conversationId = request.ConversationId,
             jsonSchema = request.JsonSchema,
             timeoutSeconds,
-            leanAgent = request.UseLeanAgent,
+            agent = request.Agent,
             images = request.Images?.Select(i => new { mimeType = i.MimeType, base64Data = i.Base64Data }).ToList()
         };
 

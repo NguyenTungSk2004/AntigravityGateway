@@ -39,12 +39,19 @@ public sealed class OpenAiChatCompletionRequest
     public JsonElement? ToolChoice { get; set; }
 
     [JsonPropertyName("response_format")]
-    [Description("Định dạng đầu ra. 'json_schema' chỉ có tác dụng khi bật EnableJsonSchemaResponseFormat (tốn thêm lượt gọi model).")]
+    [Description("Định dạng đầu ra: 'json_object' hoặc 'json_schema' trả về JSON thuần, không kèm lời dẫn.")]
     public JsonElement? ResponseFormat { get; set; }
 
     [JsonPropertyName("store")]
     [Description("false: yêu cầu dùng một lần, luôn mở hội thoại agy mới và xóa hội thoại đó sau khi xong.")]
     public bool? Store { get; set; }
+
+    /// <summary>True when the client expects the answer to be JSON.</summary>
+    public bool WantsJson() =>
+        ResponseFormat is { ValueKind: JsonValueKind.Object } format &&
+        format.TryGetProperty("type", out var type) &&
+        type.ValueKind == JsonValueKind.String &&
+        type.GetString() is "json_object" or "json_schema";
 
     /// <summary>Raw JSON schema of <c>response_format: { type: "json_schema", json_schema: { schema } }</c>, if any.</summary>
     public string? GetResponseJsonSchema() =>

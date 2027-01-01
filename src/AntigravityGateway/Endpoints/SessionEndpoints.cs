@@ -102,7 +102,8 @@ public static class SessionEndpoints
                 req.SystemInstruction ?? session.SystemInstruction,
                 isNewConversation: isNew);
 
-            var runReq = new AgyRunRequest(prompt, model, ConversationId: session.AgyConversationId);
+            var runReq = new AgyRunRequest(prompt, model, ConversationId: session.AgyConversationId,
+                Agent: isNew ? options.Value.SelectChatAgent(hasImages: false) : null);
 
             if (!req.Stream)
             {
@@ -151,7 +152,10 @@ public static class SessionEndpoints
                 .Where(i => !string.IsNullOrWhiteSpace(i.Data))
                 .Select(i => new ImageAttachment(i.ResolvedMimeType, i.Data!.Trim()))
                 .ToList();
-            var runReq = new AgyRunRequest(prompt, model, ConversationId: req.ConversationId, Images: images);
+            var hasImages = images is { Count: > 0 };
+            // A resumed conversation keeps its agent, but one started without images cannot open them.
+            var runReq = new AgyRunRequest(prompt, model, ConversationId: req.ConversationId, Images: images,
+                Agent: isNew || hasImages ? options.Value.SelectChatAgent(hasImages) : null);
 
             if (!req.Stream)
             {

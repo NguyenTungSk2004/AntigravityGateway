@@ -150,8 +150,8 @@ flowchart LR
 | `AutoConversationMaxEntries` | `500` | Max LRU prefix entries retained in memory for auto-session matching |
 | `MaxConcurrentRequests` | `4` | Max concurrent processes in Local mode |
 | `RequestTimeoutSeconds` | `600` | Per-request timeout; exceeding it returns `504` |
-| `UseLeanChatAgent` | `true` | Runs OpenAI chat requests without images on an agent without built-in tools or default system prompt, saving about 13K input tokens per new conversation |
-| `EnableJsonSchemaResponseFormat` | `false` | Passes OpenAI `response_format: json_schema` to `agy --json-schema`. Costs an extra model call per request |
+| `UseLeanChatAgent` | `true` | Runs chat, vision and image-generation requests of every API on agents that have only the tools they need and no default system prompt, saving about 13K input tokens per model call |
+| `EnableJsonSchemaResponseFormat` | `false` | Passes OpenAI `json_schema` and Gemini `responseSchema` to `agy --json-schema` instead of describing the schema in the prompt. Costs an extra model call and the default agent's 13K tokens per request |
 
 > **Enabling API key auth in Docker:** Uncomment `- AgyProxy__ApiKeys__0=${GATEWAY_API_KEY}` in `docker/docker-compose.yml` and set `GATEWAY_API_KEY` in `docker/.env`.
 

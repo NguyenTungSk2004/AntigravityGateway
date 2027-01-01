@@ -2,6 +2,7 @@ namespace AntigravityGateway.Models;
 
 public sealed record ImageAttachment(string MimeType, string Base64Data);
 
+/// <param name="Agent">Lean agent that runs the request; null keeps the CLI default, or the agent a resumed conversation started with.</param>
 public sealed record AgyRunRequest(
     string Prompt,
     string Model,
@@ -11,7 +12,7 @@ public sealed record AgyRunRequest(
     IReadOnlyList<ImageAttachment>? Images = null,
     string? FallbackPrompt = null,
     IReadOnlyList<ImageAttachment>? FallbackImages = null,
-    bool UseLeanAgent = false);
+    string? Agent = null);
 
 /// <param name="InputTokens">Input tokens not served from cache; agy counts CacheReadTokens separately.</param>
 /// <param name="TotalTokens">InputTokens + OutputTokens as reported by agy, i.e. without CacheReadTokens.</param>

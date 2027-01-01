@@ -105,8 +105,9 @@ public static partial class OpenAiEndpoints
         var fullImages = req.Messages.SelectMany(m => m.ExtractImages()).ToList();
 
         var jsonSchema = options.Value.EnableJsonSchemaResponseFormat ? req.GetResponseJsonSchema() : null;
-        // Images are read with the CLI's own view_file tool and schemas are enforced with its finish tool.
-        var useLeanAgent = options.Value.UseLeanChatAgent && fullImages.Count == 0 && jsonSchema is null;
+        var agent = options.Value.SelectChatAgent(fullImages.Count > 0, jsonSchema);
+        var wantsJson = req.WantsJson();
+        var outputFormat = wantsJson ? req.GetResponseJsonSchema() ?? "json" : null;
 
         string? conversationId = null;
         var prompt = fullPrompt;
@@ -137,13 +138,13 @@ public static partial class OpenAiEndpoints
                 var chainHashes = ConversationMatchStore.ComputeOpenAiChainHashes(nonSystem);
                 lastInputChainHash = chainHashes[^1];
 
-                scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, req.Tools, useLeanAgent);
+                scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, req.Tools, agent, outputFormat);
                 var match = matchStore.FindLongestMatch(scopeHash, chainHashes);
                 if (match is null && !PromptBuilder.HasActiveTools(req))
                 {
                     // tool_choice "none" may continue a conversation that knows the tools, but a conversation
                     // started this way never received the schemas, so register it as one without tools.
-                    scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, leanAgent: useLeanAgent);
+                    scopeHash = ConversationMatchStore.ComputeScopeHash(model, systemText, agent: agent, outputFormat: outputFormat);
                     match = matchStore.FindLongestMatch(scopeHash, chainHashes);
                 }
 
@@ -164,7 +165,7 @@ public static partial class OpenAiEndpoints
             Images: images,
             FallbackPrompt: conversationId is not null ? fullPrompt : null,
             FallbackImages: conversationId is not null ? fullImages : null,
-            UseLeanAgent: useLeanAgent);
+            Agent: agent);
 
         using var singleUseCleanup = new SingleUseConversationCleanup(
             runner, loggerFactory.CreateLogger(nameof(SingleUseConversationCleanup)), isSingleUse);
@@ -191,6 +192,13 @@ public static partial class OpenAiEndpoints
                     result.RetryAfterSeconds,
                     result.ErrorMessage ?? "agy CLI returned an error.");
                 return;
+            }
+
+            // A tool call is not the answer yet, so only plain answers are reduced to JSON.
+            var hasToolCalls = hasTools && OpenAiToolCallParser.Parse(result.ResponseText, allowedToolNames).ToolCalls.Count > 0;
+            if (wantsJson && !hasToolCalls)
+            {
+                result = result with { ResponseText = JsonAnswer.Clean(result.ResponseText) };
             }
 
             var promptTokens = result.Usage?.PromptTokens > 0
@@ -267,7 +275,8 @@ public static partial class OpenAiEndpoints
             [new OpenAiChunkChoice(0, new OpenAiDelta(Role: "assistant"), null)]);
         await WriteSseAsync(context.Response, JsonSerializer.Serialize(roleChunk, JsonOptions), ct);
 
-        if (hasTools)
+        // Tool calls and JSON answers are only usable once complete.
+        if (hasTools || wantsJson)
         {
             var fullBuffer = new StringBuilder();
             string? resolvedConversationId = conversationId;
@@ -303,6 +312,13 @@ public static partial class OpenAiEndpoints
             }
 
             var parsed = OpenAiToolCallParser.Parse(fullBuffer.ToString(), allowedToolNames);
+            if (wantsJson && parsed.ToolCalls.Count == 0)
+            {
+                var answer = JsonAnswer.Clean(fullBuffer.ToString());
+                fullBuffer.Clear().Append(answer);
+                parsed = parsed with { CleanContent = answer };
+            }
+
             if (!string.IsNullOrWhiteSpace(parsed.CleanContent))
             {
                 var textChunk = new OpenAiChatCompletionChunk(
@@ -470,10 +486,10 @@ public static partial class OpenAiEndpoints
         for (var i = 0; i < count; i++)
         {
             var agyPrompt = isEditMode
-                ? $"Use the generate_image tool (or image-generator subagent) to EDIT the attached reference image(s) according to this instruction: {req.Prompt.Trim()}.{sizeHint}{qualityHint}\n" +
+                ? $"Use the generate_image tool to EDIT the attached reference image(s) according to this instruction: {req.Prompt.Trim()}.{sizeHint}{qualityHint}\n" +
                   "Pass the attached reference image file path(s) into the image editing/generation tool so the original subject and composition are preserved while applying the requested changes.\n" +
                   "Reply ONLY with the exact saved output image file path."
-                : $"Use the generate_image tool (or image-generator subagent) to generate an image matching this prompt: {req.Prompt.Trim()}.{sizeHint}{qualityHint}\n" +
+                : $"Use the generate_image tool to generate an image matching this prompt: {req.Prompt.Trim()}.{sizeHint}{qualityHint}\n" +
                   "Reply ONLY with the exact saved image file path.";
 
             var result = await runner.RunAsync(
@@ -481,7 +497,8 @@ public static partial class OpenAiEndpoints
                     agyPrompt,
                     model,
                     TimeoutSeconds: Math.Max(options.Value.RequestTimeoutSeconds, 180),
-                    Images: isEditMode ? referenceImages : null),
+                    Images: isEditMode ? referenceImages : null,
+                    Agent: options.Value.UseLeanChatAgent ? AgyWorkerAgent.LeanAgent.Image : null),
                 ct);
             if (!result.IsSuccess)
             {

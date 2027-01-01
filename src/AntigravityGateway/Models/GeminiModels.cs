@@ -103,8 +103,22 @@ public sealed class GeminiGenerationConfig
     public string? ResponseMimeType { get; set; }
 
     [JsonPropertyName("responseSchema")]
-    [Description("JSON Schema ép cấu trúc dữ liệu trả về (truyền qua --json-schema của agy).")]
+    [Description("JSON Schema ép cấu trúc dữ liệu trả về.")]
     public JsonElement? ResponseSchema { get; set; }
+
+    [JsonPropertyName("responseJsonSchema")]
+    [Description("JSON Schema chuẩn, dùng thay cho responseSchema.")]
+    public JsonElement? ResponseJsonSchema { get; set; }
+
+    /// <summary>Schema of the answer, or null when the client set none.</summary>
+    public string? GetSchema() =>
+        ResponseSchema is { ValueKind: JsonValueKind.Object } schema ? schema.GetRawText()
+        : ResponseJsonSchema is { ValueKind: JsonValueKind.Object } jsonSchema ? jsonSchema.GetRawText()
+        : null;
+
+    /// <summary>True when the client expects the answer to be JSON.</summary>
+    public bool WantsJson() =>
+        string.Equals(ResponseMimeType, "application/json", StringComparison.OrdinalIgnoreCase) || GetSchema() is not null;
 }
 
 public sealed class GeminiGenerateContentResponse

@@ -188,7 +188,7 @@ public static class GeminiEndpoints
         }
 
         var (agyRequest, scopeHash, lastInputChainHash) = BuildGeminiAgyRequest(
-            req, model, fullPrompt, fullImages, ExtractResponseSchema(req.GenerationConfig), promptBuilder, matchStore, options);
+            req, model, fullPrompt, fullImages, promptBuilder, matchStore, options);
 
         var result = await runner.RunAsync(agyRequest, ct);
 
@@ -202,6 +202,11 @@ public static class GeminiEndpoints
 
             await WriteGeminiErrorAsync(context, code, result.ErrorMessage ?? "agy CLI returned an error.", status);
             return;
+        }
+
+        if (req.GenerationConfig?.WantsJson() == true)
+        {
+            result = result with { ResponseText = JsonAnswer.Clean(result.ResponseText) };
         }
 
         if (scopeHash is not null && lastInputChainHash is not null && !string.IsNullOrWhiteSpace(result.ConversationId))
@@ -274,7 +279,7 @@ public static class GeminiEndpoints
         var alt = context.Request.Query["alt"].ToString();
         var isSse = string.Equals(alt, "sse", StringComparison.OrdinalIgnoreCase);
         var (agyRequest, scopeHash, lastInputChainHash) = BuildGeminiAgyRequest(
-            req, model, fullPrompt, fullImages, ExtractResponseSchema(req.GenerationConfig), promptBuilder, matchStore, options);
+            req, model, fullPrompt, fullImages, promptBuilder, matchStore, options);
 
         if (isSse)
         {
@@ -289,6 +294,8 @@ public static class GeminiEndpoints
             await context.Response.WriteAsync("[\n", ct);
         }
 
+        // A JSON answer is only usable once complete, and is cleaned before it is sent.
+        var wantsJson = req.GenerationConfig?.WantsJson() == true;
         var accumulated = new StringBuilder();
         var emittedAnyChunk = false;
         AgyTokenUsage? finalUsage = null;
@@ -311,6 +318,11 @@ public static class GeminiEndpoints
             {
                 streamSucceeded = true;
                 accumulated.Append(evt.TextDelta);
+                if (wantsJson)
+                {
+                    continue;
+                }
+
                 var chunk = new GeminiGenerateContentResponse
                 {
                     Candidates =
@@ -338,6 +350,12 @@ public static class GeminiEndpoints
                 var remainingText = (!emittedAnyChunk && !string.IsNullOrEmpty(evt.FullResponse))
                     ? evt.FullResponse
                     : string.Empty;
+
+                if (wantsJson)
+                {
+                    remainingText = JsonAnswer.Clean(accumulated.Length > 0 ? accumulated.ToString() : evt.FullResponse ?? string.Empty);
+                    accumulated.Clear();
+                }
 
                 if (!string.IsNullOrEmpty(remainingText))
                 {
@@ -452,16 +470,6 @@ public static class GeminiEndpoints
         await response.Body.FlushAsync(ct);
     }
 
-    private static string? ExtractResponseSchema(GeminiGenerationConfig? cfg)
-    {
-        if (cfg?.ResponseSchema is { ValueKind: JsonValueKind.Object } schema)
-        {
-            return schema.GetRawText();
-        }
-
-        return null;
-    }
-
     private static GeminiUsageMetadata ToUsageMetadata(AgyTokenUsage? usage, string prompt, string output)
     {
         if (usage is not null && usage.TotalTokens > 0)
@@ -491,11 +499,14 @@ public static class GeminiEndpoints
         string model,
         string fullPrompt,
         List<ImageAttachment> fullImages,
-        string? jsonSchema,
         PromptBuilder promptBuilder,
         ConversationMatchStore matchStore,
         AgyProxyOptions options)
     {
+        var schema = req.GenerationConfig?.GetSchema();
+        var cliSchema = options.EnableJsonSchemaResponseFormat ? schema : null;
+        var agent = options.SelectChatAgent(fullImages.Count > 0, cliSchema);
+        var outputFormat = req.GenerationConfig?.WantsJson() == true ? schema ?? "json" : null;
         string? conversationId = null;
         var prompt = fullPrompt;
         var images = fullImages;
@@ -506,7 +517,7 @@ public static class GeminiEndpoints
         {
             var sysInstruction = req.SystemInstruction ?? req.SystemInstructionSnake;
             var sysText = PromptBuilder.ExtractPartsText(sysInstruction?.Parts);
-            scopeHash = ConversationMatchStore.ComputeScopeHash(model, sysText);
+            scopeHash = ConversationMatchStore.ComputeScopeHash(model, sysText, agent: agent, outputFormat: outputFormat);
             var chainHashes = ConversationMatchStore.ComputeGeminiChainHashes(req.Contents);
             lastInputChainHash = chainHashes[^1];
 
@@ -524,10 +535,11 @@ public static class GeminiEndpoints
             Prompt: prompt,
             Model: model,
             ConversationId: conversationId,
-            JsonSchema: jsonSchema,
+            JsonSchema: cliSchema,
             Images: images,
             FallbackPrompt: conversationId is not null ? fullPrompt : null,
-            FallbackImages: conversationId is not null ? fullImages : null);
+            FallbackImages: conversationId is not null ? fullImages : null,
+            Agent: agent);
 
         return (agyRequest, scopeHash, lastInputChainHash);
     }

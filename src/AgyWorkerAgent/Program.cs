@@ -191,10 +191,10 @@ app.MapPost("/internal/stream", async (HttpContext context, WorkerStreamRequest 
             startInfo.ArgumentList.Add(req.Model);
         }
 
-        if (req.LeanAgent)
+        if (LeanAgent.IsKnown(req.Agent))
         {
             startInfo.ArgumentList.Add("--agent");
-            startInfo.ArgumentList.Add(LeanAgent.Name);
+            startInfo.ArgumentList.Add(req.Agent!);
         }
 
         if (!string.IsNullOrWhiteSpace(req.ConversationId))
@@ -542,7 +542,7 @@ public sealed record WorkerStreamRequest(
     string? JsonSchema = null,
     int? TimeoutSeconds = null,
     IReadOnlyList<WorkerImageAttachment>? Images = null,
-    bool LeanAgent = false);
+    string? Agent = null);
 
 public sealed record WorkerModelItem(string Id, string DisplayName);
 

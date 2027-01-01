@@ -29,7 +29,8 @@ public sealed class ConversationMatchStore
         string model,
         string? systemInstruction,
         IReadOnlyList<OpenAiTool>? tools = null,
-        bool leanAgent = false)
+        string? agent = null,
+        string? outputFormat = null)
     {
         var input = $"{model.Trim().ToLowerInvariant()}\n{systemInstruction?.Trim() ?? string.Empty}";
         if (tools is { Count: > 0 })
@@ -37,9 +38,14 @@ public sealed class ConversationMatchStore
             input += $"\n[tools:{Sha256Hex(JsonSerializer.Serialize(tools))}]";
         }
 
-        if (leanAgent)
+        if (agent is not null)
         {
-            input += "\n[lean]";
+            input += $"\n[agent:{agent}]";
+        }
+
+        if (outputFormat is not null)
+        {
+            input += $"\n[format:{Sha256Hex(outputFormat)}]";
         }
 
         return Sha256Hex(input);

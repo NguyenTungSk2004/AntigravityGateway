@@ -63,17 +63,25 @@ public sealed partial class AgyProxyOptions
     public int AutoConversationMaxEntries { get; set; } = 500;
 
     /// <summary>
-    /// Passes OpenAI <c>response_format: json_schema</c> to <c>agy --json-schema</c>. Off by default: measured on
+    /// Passes OpenAI <c>json_schema</c> and Gemini <c>responseSchema</c> to <c>agy --json-schema</c> instead of describing
+    /// the schema in the prompt. Off by default: measured on
     /// 2026-12-25, the CLI made a second model call to force its "finish" tool, resending the whole context,
     /// and the response text contained the plain answer followed by the JSON.
     /// </summary>
     public bool EnableJsonSchemaResponseFormat { get; set; }
 
     /// <summary>
-    /// Runs OpenAI chat requests without images on a custom agent that has no built-in tools or default system prompt.
-    /// Saves about 13K input tokens per new conversation.
+    /// Runs requests on custom agents that have only the tools they need and no default system prompt.
+    /// Saves about 13K input tokens per model call. See <see cref="AgyWorkerAgent.LeanAgent"/>.
     /// </summary>
     public bool UseLeanChatAgent { get; set; } = true;
+
+    /// <summary>Agent for a chat request, or null when the CLI default has to run it.</summary>
+    public string? SelectChatAgent(bool hasImages, string? cliJsonSchema = null) =>
+        // The CLI enforces schemas with a finish tool that lean agents do not have.
+        !UseLeanChatAgent || cliJsonSchema is not null
+            ? null
+            : hasImages ? AgyWorkerAgent.LeanAgent.Vision : AgyWorkerAgent.LeanAgent.Chat;
 
     public string NormalizeModelName(string? requestedModel)
     {

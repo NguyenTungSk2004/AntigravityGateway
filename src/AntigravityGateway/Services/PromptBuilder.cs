@@ -66,11 +66,9 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
 
         if (request.GenerationConfig is { } cfg)
         {
-            if (string.Equals(cfg.ResponseMimeType, "application/json", StringComparison.OrdinalIgnoreCase))
+            if (cfg.WantsJson())
             {
-                sb.AppendLine();
-                sb.AppendLine("[Output Format]");
-                sb.AppendLine("Return strictly valid JSON only, without markdown code fences or extra commentary.");
+                AppendJsonFormat(sb, cfg.GetSchema(), isDelta);
             }
 
             if (cfg.StopSequences is { Count: > 0 })
@@ -199,7 +197,37 @@ public sealed class PromptBuilder(IOptions<AgyProxyOptions> options)
             sb.Append("Respond as Assistant to the latest message.");
         }
 
+        if (request.WantsJson())
+        {
+            AppendJsonFormat(sb, request.GetResponseJsonSchema(), isDelta);
+        }
+
         return sb.ToString().Trim();
+    }
+
+    private void AppendJsonFormat(StringBuilder sb, string? schema, bool isDelta)
+    {
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.AppendLine("[Output Format]");
+        if (isDelta)
+        {
+            // The resumed conversation already contains the schema.
+            sb.AppendLine("Answer with one JSON value only, in the same format as before.");
+            return;
+        }
+
+        sb.AppendLine("Answer with one strictly valid JSON value only, without markdown code fences or extra commentary.");
+        if (schema is not null && !options.Value.EnableJsonSchemaResponseFormat)
+        {
+            sb.AppendLine($"It must match this JSON Schema: {CompactJson(schema)}");
+        }
+    }
+
+    private static string CompactJson(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return JsonSerializer.Serialize(document.RootElement, PromptJsonOptions);
     }
 
     /// <summary>True when the request offers tools and does not disable them with tool_choice "none".</summary>
